@@ -7,10 +7,11 @@
  "frequence": "toutes les 10 à 20 minutes",
  "note": "Données vivantes servies par Supabase (lecture seule, clé publique). Le catalogue est calculé à chaque appel : il n'y a pas de fichier statique.",
  "fichiers": {
-  "catalogue": "https://rtygalgkixjttiezdcym.supabase.co/rest/v1/rpc/api_v1_catalogue?lim=50&apikey=sb_publishable_BvcBt8lwp1wM5sD5_zn2rQ_R7ngt8-p"
+  "catalogue": "https://rtygalgkixjttiezdcym.supabase.co/rest/v1/rpc/api_v1_catalogue?lim=50&apikey=sb_publishable_BvcBt8lwp1wM5sD5_zn2rQ_R7ngt8-p",
+  "changements": "https://rtygalgkixjttiezdcym.supabase.co/rest/v1/rpc/api_v1_changements?lim=100&apikey=sb_publishable_BvcBt8lwp1wM5sD5_zn2rQ_R7ngt8-p"
  },
  "parametres_catalogue": {
-  "lim": "1 à 200 (50 par défaut)",
+  "lim": "1 à 50 (50 par défaut)",
   "cat": "rubrique (politique, international, économie…)",
   "tag": "sujet (ex. « guerre en ukraine »)"
  },
@@ -20,5 +21,16 @@
  },
  "types": [
   "histoire"
- ]
+ ],
+ "synchronisation": {
+  "principe": "Données vivantes : pas de manifeste en fichiers. L'application garde le curseur renvoyé et rappelle « changements » avec lui ; tant que « suite » vaut true, elle rappelle aussitôt.",
+  "premiere_fois": "Sans curseur : les histoires nouvelles ou modifiées des dernières 48 heures.",
+  "parametres": {
+   "depuis": "curseur.depuis (date ISO)",
+   "apres_id": "curseur.apres_id",
+   "lim": "1 à 200 (100 par défaut)"
+  },
+  "reponse": "{ version, projet, maj, elements[], curseur: {depuis, apres_id}, suite }",
+  "suppressions": "Aucune : une histoire n'est jamais retirée ; l'application peut oublier celles dont details.derniere_vue a plus de 7 jours."
+ }
 }
