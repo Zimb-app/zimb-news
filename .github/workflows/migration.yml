@@ -7,6 +7,11 @@ name: Migration de la base (zimb-news vers zimb)
 # À supprimer, avec ANCIEN_DB_URL, une fois la migration vérifiée.
 on:
   workflow_dispatch:
+    inputs:
+      copier:
+        description: "Copier (sinon : tester les connexions seulement)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -35,7 +40,18 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client-17
           echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
 
+      - name: Tester chaque connexion
+        run: |
+          ok=1
+          for v in ANCIEN_DB_URL NOUVEAU_DB_URL; do
+            u="${!v}"; hote=$(echo "$u" | sed -E 's#^[a-z]+://([^:]+):[^@]*@([^/]+)/.*#utilisateur , serveur #')
+            if r=$(psql "$u" -Atc "select current_user || ' sur ' || current_database()" 2>&1); then echo "$v : OK ($r ; $hote)"
+            else echo "$v : ÉCHEC ($hote) : $(echo "$r" | tail -1)"; ok=0; fi
+          done
+          [ $ok = 1 ] || exit 1
+
       - name: Vérifier les deux bases
+        if: inputs.copier
         run: |
           psql "$ANCIEN_DB_URL" -Atc "select 'ancienne : ' || count(*) || ' articles' from public.articles"
           psql "$NOUVEAU_DB_URL" -Atc "select 'nouvelle : ' || count(*) || ' tables dans public (attendu : aucune)' from information_schema.tables where table_schema = 'public'"
@@ -43,6 +59,7 @@ jobs:
           if [ "$n" != "0" ]; then echo "::error::La nouvelle base a déjà des tables dans public ou tv_private : copie annulée"; exit 1; fi
 
       - name: Copier (une seule transaction)
+        if: inputs.copier
         run: |
           pg_dump "$ANCIEN_DB_URL" --schema=public --schema=tv_private --no-owner -f copie.sql
           # le schéma public existe déjà dans la nouvelle base
@@ -51,6 +68,7 @@ jobs:
           psql "$NOUVEAU_DB_URL" -q -v ON_ERROR_STOP=1 --single-transaction -f copie.sql
 
       - name: Comparer les nombres de lignes
+        if: inputs.copier
         run: |
           q="select table_schema || '.' || table_name from information_schema.tables where table_schema in ('public', 'tv_private') and table_type = 'BASE TABLE' order by 1"
           ecart=0
