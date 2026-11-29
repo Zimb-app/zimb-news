@@ -25,6 +25,7 @@ Variables d'environnement :
 
 from __future__ import annotations
 
+import collections
 import datetime as dt
 import hashlib
 import json
@@ -53,7 +54,7 @@ RATTRAPAGE = dt.timedelta(hours=float(os.environ.get("RATTRAPAGE_HEURES") or 6))
 ACTIVE_HOURS = int(os.environ.get("ACTIVE_HOURS") or 6)
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 MAX_ARTICLES = 400
-MAX_THREADS = 80        # histoires actives lues : rattachement automatique et manifeste (mis en cache, donc peu coûteux)
+MAX_THREADS = 120       # histoires actives lues : rattachement automatique et manifeste (mis en cache, donc peu coûteux)
 SNIPPET_CHARS = 320
 
 # Manifeste et mise en cache du prompt (cache d'une heure : un passage toutes les 15 min le garde chaud ;
@@ -73,6 +74,7 @@ EMPREINTE_SIM = 0.45     # texte déjà vu sous un autre slug : rattaché à la 
 # Texte déjà écarté par Claude : plus jamais réanalysé, sauf s'il devient très repris — au moins REPRISES_SEUIL
 # parutions en tout, et deux fois plus qu'à sa dernière analyse (on le revoit à 3, 6, 12… parutions, pas à chaque copie)
 REPRISES_SEUIL = 3
+ECHECS_MAX = 4          # échecs de suite sur un même lot avant de le sauter
 
 # Sources jamais gardées : au moins SOURCES_MIN articles décidés et aucun gardé → plus analysées,
 # sauf un article sur SOURCES_EXPLORATION (une source qui change peut revenir)
@@ -125,7 +127,8 @@ def list_recent_files(http: httpx.Client, now: dt.datetime) -> list[tuple[str, d
     return sorted(files, key=lambda f: f[2])
 
 
-def choisir_fichiers(files: list[tuple[str, dt.datetime, dt.datetime]], previous: dt.datetime | None):
+def choisir_fichiers(files: list[tuple[str, dt.datetime, dt.datetime]], previous: dt.datetime | None,
+                     lot: dt.timedelta = LOT):
     """Fichiers à lire : reprise là où le dernier passage réussi s'est arrêté (rien n'est sauté après un retard
     du cron, une panne ou une erreur), par lots d'au plus LOT — un retard se rattrape en quelques passages.
     Retourne (début de fenêtre, fichiers choisis, nombre de fichiers laissés aux passages suivants)."""
@@ -137,7 +140,7 @@ def choisir_fichiers(files: list[tuple[str, dt.datetime, dt.datetime]], previous
             f"{plancher:%d/%m %H:%M} UTC ignorés (trop anciens pour l'actualité du moment).")
         debut = plancher
     pending = [f for f in files if f[2] > debut]
-    selected = [f for f in pending if f[2] < pending[0][2] + LOT]
+    selected = [f for f in pending if f[2] < pending[0][2] + lot]
     return debut, selected, len(pending) - len(selected)
 
 
@@ -162,13 +165,8 @@ def domain_of(url: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
-def slug_of(url: str) -> str:
-    """Dernier segment d'URL, sans extension ni identifiant numérique."""
-    seg = [p for p in urlparse(url).path.split("/") if p]
-    if not seg:
-        return ""
-    s = seg[-1].lower()
-    s = re.sub(r"\.(php|html?|aspx?)$", "", s)
+def _nettoyer_slug(s: str) -> str:
+    s = re.sub(r"\.(php|html?|aspx?)$", "", s.lower())
     for _ in range(3):  # plusieurs identifiants peuvent s'enchaîner (4265337-20261125-…)
         s = re.sub(r"[_.-]?\d{5,}[_.-]?$", "", s)   # identifiant final (…-13669313, .3000531.)
         s = re.sub(r"^\d{5,}[_.-]?", "", s)         # identifiant initial (4265337-…)
@@ -176,9 +174,53 @@ def slug_of(url: str) -> str:
     return s.strip("-_.")
 
 
+def slug_of(url: str) -> str:
+    """Dernier segment d'URL, sans extension ni identifiant numérique. S'il est trop court (…/titre-de-l-article/
+    actualite/61234), le segment le plus proche de la fin qui ressemble à un titre (au moins 15 caractères et un tiret)."""
+    seg = [p for p in urlparse(url).path.split("/") if p]
+    if not seg:
+        return ""
+    s = _nettoyer_slug(seg[-1])
+    if len(s) < 15:
+        for p in reversed(seg[:-1]):
+            c = _nettoyer_slug(p)
+            if len(c) >= 15 and re.search(r"[-_]", c):
+                return c
+    return s
+
+
 def title_from_slug(slug: str) -> str:
     words = re.sub(r"[-_]+", " ", slug).strip()
     return (words[:1].upper() + words[1:])[:160] if words else ""
+
+
+# Mentions de service sans information (paywall, temps de lecture) retirées des extraits
+SERVICE = re.compile(
+    r"(?:\S+ )?tronqué\. Abonnez-vous pour lire l'article complet\.?|Abonnez-vous pour lire l'article complet\.?"
+    r"|(?:\S+ )?Déjà abonné \? Je me connecte|Article réservé aux abonnés\.?|Cet article (?:vous est offert|est réservé aux abonnés)\.?"
+    r"|(?:Temps de )?lecture ?: ?\d+ ?min\.?", re.I)
+DEBUT_PHRASE = re.compile(r"[.!?»…]\s+(?=[A-ZÀ-ÖØ-Ý«\"“])")
+ARCHIVE_JOURS = 60   # adresse datée (…/2019/07/…) de plus de 60 jours : page d'archive recrawlée, ignorée
+
+
+def extrait(clean: str) -> str:
+    """Extrait envoyé à Claude, pris dans les SNIPPET_CHARS premiers caractères du texte : sans mentions de
+    service, et sans le bout de phrase initial (le texte reconstitué commence souvent au milieu d'une phrase :
+    on repart du début de la phrase suivante s'il est dans les 120 premiers caractères)."""
+    s = re.sub(r"\s+", " ", SERVICE.sub(" ", clean[:SNIPPET_CHARS])).strip()
+    if s and not re.match(r"[A-ZÀ-ÖØ-Ý«\"“]", s):
+        m = DEBUT_PHRASE.search(s[:120])
+        if m:
+            s = s[m.end():]
+    return s
+
+
+def adresse_archive(url: str, maintenant: dt.datetime) -> bool:
+    m = re.search(r"/((?:19|20)\d{2})/(\d{1,2})/", urlparse(url).path)
+    if not m or not 1 <= int(m.group(2)) <= 12:
+        return False
+    return dt.datetime(int(m.group(1)), int(m.group(2)), 1, tzinfo=dt.timezone.utc) \
+        < maintenant - dt.timedelta(days=ARCHIVE_JOURS + 31)
 
 
 def load_rows(paths: list[Path]) -> list[dict]:
@@ -192,37 +234,51 @@ def load_rows(paths: list[Path]) -> list[dict]:
         """,
         [[str(p) for p in paths]],
     ).fetchall()
-    out = []
+    out, maintenant, courts, archives = [], dt.datetime.now(dt.timezone.utc), collections.Counter(), 0
     for url, date, text in rows:
         slug = slug_of(url)
-        if len(slug) < 15:          # page d'accueil, rubrique, page de service
+        if len(slug) < 15:          # page d'accueil, rubrique, tag, forum, page de service
+            courts[domain_of(url)] += 1
+            continue
+        if adresse_archive(url, maintenant):
+            archives += 1
             continue
         clean = re.sub(r"\s+", " ", text).strip()
         out.append({
             "url": url,
             "domain": domain_of(url).split(":")[0],
             "title_guess": title_from_slug(slug),
-            "snippet": clean[:SNIPPET_CHARS],
+            "snippet": extrait(clean),
             "observed_at": date,
             "_slug": slug,
             # empreinte du texte : regroupe les reprises dans le passage et, enregistrée en base, d'un passage à l'autre
             "_fp": hashlib.sha1(strip_accents(clean[:400].lower()).encode()).hexdigest()[:16],
         })
+    if courts or archives:
+        log(f"Ignorés : {sum(courts.values())} adresse(s) sans titre exploitable ("
+            + ", ".join(f"{d} {n}" for d, n in courts.most_common(5)) + f"), {archives} page(s) d'archive datée(s)")
     return out
 
 
 def group_mirrors(rows: list[dict]) -> list[dict]:
-    """Regroupe les reprises syndiquées : même slug ou même début de texte."""
-    articles, index = [], {}
+    """Regroupe les reprises syndiquées : même slug, ou même début de texte chez un autre média (chez le même
+    média avec un autre slug, un début identique est un habillage commun : bandeau, chapô de rubrique)."""
+    articles, index, habillages = [], {}, set()
     for art in rows:
         key = index.get(art["_slug"])
-        if key is None:
+        if key is None and art["_fp"] not in habillages:
             key = index.get(art["_fp"])
+            if key is not None and articles[key]["domain"] == art["domain"]:
+                habillages.add(art["_fp"])   # début de texte commun à deux articles du même média : inutilisable
+                index.pop(art["_fp"], None)
+                key = None
         if key is not None:
             articles[key]["mirrors"].append(art)
             continue
         art["mirrors"] = []
-        index[art["_slug"]] = index[art["_fp"]] = len(articles)
+        index[art["_slug"]] = len(articles)
+        if art["_fp"] not in habillages:
+            index[art["_fp"]] = len(articles)
         articles.append(art)
     return articles   # la limite MAX_ARTICLES s'applique à l'appel principal, après filtres et tri
 
@@ -253,13 +309,15 @@ def filtrer_sources(articles: list[dict], ignorees: set[str]) -> tuple[list[dict
     return gardes, filtres
 
 
-def empreinte_connue(art: dict, connues: dict) -> tuple[dict | None, bool]:
-    """Résultat d'un passage précédent pour ce texte (l'article ou l'une de ses reprises) ; True si même slug."""
+def empreinte_connue(art: dict, connues: dict) -> tuple[dict | None, bool, bool]:
+    """Résultat d'un passage précédent pour ce texte (l'article ou l'une de ses reprises),
+    puis : même slug ? autre média (reprise) ? — un média connu inconnu ('') ne compte pas comme autre."""
     for m in [art] + art["mirrors"]:
         hit = connues.get(m["_fp"])
         if hit:
-            return hit, hit["slug"] == m["_slug"]
-    return None, False
+            d = hit.get("domaine") or ""
+            return hit, hit["slug"] == m["_slug"], bool(d) and d != m["domain"]
+    return None, False, False
 
 
 def route_articles(articles: list[dict], threads: list[dict], connues: dict | None = None) -> dict:
@@ -283,10 +341,12 @@ def route_articles(articles: list[dict], threads: list[dict], connues: dict | No
     auto: dict[int, list[int]] = {}
     rest = []
     for k, art in enumerate(articles):
-        hit, meme_slug = empreinte_connue(art, connues)
+        hit, meme_slug, autre_media = empreinte_connue(art, connues)
         if hit:
             tid = hit["thread_id"]
-            if tid is None:
+            # déjà écarté : ignoré s'il reparaît sous le même slug ou chez un autre média ; chez le même média
+            # sous un autre slug, le début commun est un habillage (bandeau, chapô) : analysé normalement
+            if tid is None and (meme_slug or autre_media):
                 n_avant = hit.get("n") or 1
                 total = n_avant + 1 + len(art["mirrors"])
                 if total < max(REPRISES_SEUIL, 2 * (hit.get("n_analyse") or 1)):
@@ -642,15 +702,24 @@ def rpc(http: httpx.Client, name: str, body: dict):
     return r.json()
 
 
-def last_window_end(http: httpx.Client) -> dt.datetime | None:
+def etat_passages(http: httpx.Client) -> tuple[dt.datetime | None, int, dt.datetime | None]:
+    """(fin de fenêtre du dernier passage réussi, nombre d'échecs qui l'ont suivi, fin du dernier passage)."""
     r = http.get(
         f"{os.environ['SUPABASE_URL']}/rest/v1/runs",
-        params={"select": "window_end", "status": "in.(ok,no_data)", "order": "id.desc", "limit": "1"},
+        params={"select": "window_end,finished_at,status", "order": "id.desc", "limit": "20"},
         headers=supabase_headers(),
     )
     r.raise_for_status()
     rows = r.json()
-    return dt.datetime.fromisoformat(rows[0]["window_end"]) if rows and rows[0]["window_end"] else None
+    echecs, previous = 0, None
+    for row in rows:
+        if row["status"] in ("ok", "no_data"):
+            previous = parse_ts(row["window_end"]) if row["window_end"] else None
+            break
+        if row["status"] == "error":
+            echecs += 1
+    fin = parse_ts(rows[0]["finished_at"]) if rows and rows[0].get("finished_at") else None
+    return previous, echecs, fin
 
 
 def known_urls(http: httpx.Client, urls: list[str]) -> set[str]:
@@ -688,7 +757,7 @@ def parse_ts(s: str) -> dt.datetime:
     return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
-def preparer_manifeste(http: httpx.Client, threads: list[dict], now: dt.datetime) -> dict:
+def preparer_manifeste(http: httpx.Client, threads: list[dict], now: dt.datetime, regulier: bool = True) -> dict:
     """Manifeste à envoyer : le courant, prolongé d'une entrée de journal, ou un nouveau.
     Retourne {id (None si nouveau), texte, journal (textes déjà enregistrés), ajout, etat, cache, persister}."""
     try:
@@ -725,10 +794,9 @@ def preparer_manifeste(http: httpx.Client, threads: list[dict], now: dt.datetime
         log(f"Sujets de la semaine indisponibles : {e}")
         known_tags = []
     texte, etat = construire_manifeste(threads, known_tags, now)
-    # Écrire dans le cache coûte 2 fois le prix normal : ce n'est rentable que si un autre appel suit dans
-    # l'heure. Après une interruption (premier manifeste, cache expiré), on envoie sans cache ; le passage
-    # suivant, s'il vient vite, écrira le cache et les autres le reliront.
-    regulier = m is not None and now - parse_ts(m["utilise_le"]) <= dt.timedelta(minutes=CACHE_MINUTES)
+    # Écrire dans le cache coûte 2 fois le prix normal : rentable seulement si un autre appel suit dans l'heure.
+    # Passages réguliers (le dernier date de moins de 40 min) : on écrit dès ce passage ; après une interruption
+    # du cron, on envoie sans cache, et le passage suivant l'écrira s'il vient vite.
     return {"id": None, "texte": texte, "journal": [], "ajout": "", "etat": etat, "cache": persister and regulier,
             "persister": persister,
             "info": f"nouveau manifeste ({raison}), {len(threads)} histoires" + ("" if regulier else ", sans cache")}
@@ -750,7 +818,8 @@ def main() -> int:
         log("Aucun fichier GDELT trouvé.")
         return 0
     dernier = files[-1][2]
-    previous = None if DRY_RUN else last_window_end(http)
+    previous, echecs, derniere_fin = (None, 0, None) if DRY_RUN else etat_passages(http)
+    regulier = derniere_fin is not None and started - derniere_fin <= dt.timedelta(minutes=40)
     if os.environ.get("REPRENDRE_DEPUIS"):   # lancement manuel : relire des fichiers sautés (dans la limite de RATTRAPAGE)
         previous = parse_ts(os.environ["REPRENDRE_DEPUIS"])
         log(f"Reprise demandée depuis {previous:%d/%m %H:%M} UTC (les adresses déjà vues restent ignorées).")
@@ -758,7 +827,17 @@ def main() -> int:
         log(f"Rien de nouveau depuis {previous:%H:%M} UTC.")
         return 0
 
-    window_start, selected, reste = choisir_fichiers(files, previous)
+    # Après des échecs répétés sur le même lot (réponse trop longue, refus…), lot réduit à une publication ;
+    # au-delà, lot sauté pour ne pas repayer indéfiniment les mêmes appels
+    if echecs >= ECHECS_MAX and previous:
+        window_start, selected, _ = choisir_fichiers(files, previous, WINDOW)
+        log(f"  ! {echecs} échecs de suite : fenêtre {window_start:%H:%M} → {selected[-1][2]:%H:%M} UTC sautée.")
+        rpc(http, "ingest_run_v2", {"payload": {
+            "started_at": started.isoformat(), "window_start": window_start.isoformat(),
+            "window_end": selected[-1][2].isoformat(), "source_files": [f[0] for f in selected], "n_articles": 0,
+            "seen_urls": [], "status": "no_data", "error": f"lot sauté après {echecs} échecs", "groups": []}})
+        return 0
+    window_start, selected, reste = choisir_fichiers(files, previous, WINDOW if echecs >= 2 else LOT)
     window_end = selected[-1][2]
     log(f"Fenêtre {window_start:%Y-%m-%d %H:%M} → {window_end:%H:%M} UTC, {len(selected)} fichier(s)"
         + (f", {reste} autre(s) en attente pour les passages suivants (rattrapage)" if reste else ""))
@@ -826,7 +905,7 @@ def main() -> int:
 
     manif, content = None, []
     if prompt_articles:
-        manif = preparer_manifeste(http, threads, started)
+        manif = preparer_manifeste(http, threads, started, regulier)
         journal = manif["journal"] + ([manif["ajout"]] if manif["ajout"] else [])
         texte_articles = articles_texte(prompt_articles, probe_of, deja_vus)
         content = prompt_blocks(manif["texte"], journal, texte_articles, manif["cache"])
@@ -880,6 +959,19 @@ def main() -> int:
         "cache_read_tokens": usage.get("cache_read_tokens", 0),
         "cache_write_tokens": usage.get("cache_write_tokens", 0),
         **tri_usage,
+        # relevé du passage : ce que chaque étape a retenu ou écarté, et la taille de ce qui est parti chez Claude
+        "etapes": {
+            "fichiers": len(selected), "lignes": len(rows), "deja_vues": len(known), "distincts": n_distincts,
+            "sources_ignorees": len(filtres), "reprises": n_rep, "ecartes_connus": len(routing["ecartes"]),
+            "tres_repris": len(deja_vus), "auto": n_auto, "tri_candidats": len(candidats),
+            "tri_ecartes": len(tri_ecartes), "envoyes": len(prompt_articles),
+            "car_manifeste": len(manif["texte"]) if manif else 0,
+            "car_journal": sum(len(j) for j in manif["journal"]) if manif else 0,
+            "car_ajout": len(manif["ajout"]) if manif else 0,
+            "car_articles": len(texte_articles) if manif else 0,
+            "nouveau_manifeste": bool(manif and manif["id"] is None), "cache": bool(manif and manif["cache"]),
+            "gardes": sum(1 for g in groups for m in g["members"] if not m["mirror"]),
+        },
         "empreintes": [{"u": m["url"], "e": m["_fp"], "s": m["_slug"], "d": m["domain"], "a": flag}
                        for groupe, flag in ((analyses, True), (revus, False))
                        for a in groupe for m in [a] + a["mirrors"]],
@@ -890,10 +982,12 @@ def main() -> int:
             "etat": manif["etat"],
             "ajout": {"le": started.isoformat(timespec="seconds"), "texte": manif["ajout"]} if manif["ajout"] else None,
         }
-    try:
-        rpc(http, "news_apres_run", {"payload": apres})
-    except RuntimeError as e:   # sans conséquence sur le relevé : le prochain passage recalculera
-        log(f"Empreintes et manifeste non enregistrés : {e}")
+    for essai in (1, 2):
+        try:
+            rpc(http, "news_apres_run", {"payload": apres})
+            break
+        except (RuntimeError, httpx.HTTPError) as e:   # relevé déjà enregistré : on perd au pire empreintes et cache
+            log(f"Empreintes et manifeste non enregistrés (essai {essai}) : {str(e)[:300]}")
 
     titles = {t["id"]: t["title"] for t in threads}
     n_new = sum(1 for g in groups if not g["thread_id"])
