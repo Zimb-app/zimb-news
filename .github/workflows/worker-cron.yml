@@ -50,5 +50,7 @@ jobs:
           WINDOW_MINUTES: ${{ vars.WINDOW_MINUTES }}
           ACTIVE_HOURS: ${{ vars.ACTIVE_HOURS }}
           MANIFESTE_HEURES: ${{ vars.MANIFESTE_HEURES }}
+          TRI_MODEL: ${{ vars.TRI_MODEL }}
+          SOURCES_MIN: ${{ vars.SOURCES_MIN }}
           AUTO_ATTACH: ${{ vars.AUTO_ATTACH }}
           EMBED_CACHE: .cache/fastembed

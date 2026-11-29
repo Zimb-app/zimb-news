@@ -72,6 +72,15 @@ EMPREINTE_SIM = 0.45     # texte déjà vu sous un autre slug : rattaché à la 
 # parutions en tout, et deux fois plus qu'à sa dernière analyse (on le revoit à 3, 6, 12… parutions, pas à chaque copie)
 REPRISES_SEUIL = 3
 
+# Sources jamais gardées : au moins SOURCES_MIN articles décidés et aucun gardé → plus analysées,
+# sauf un article sur SOURCES_EXPLORATION (une source qui change peut revenir)
+SOURCES_MIN = int(os.environ.get("SOURCES_MIN") or 30)
+SOURCES_EXPLORATION = 10
+
+# Premier tri par un modèle peu coûteux (Haiku 5.5, ~20 fois moins cher en entrée que Sonnet 5.5) :
+# il écarte ce qui n'est manifestement pas de l'actualité avant l'appel principal. TRI_MODEL=aucun pour désactiver.
+TRI_MODEL = os.environ.get("TRI_MODEL") or "claude-haiku-5-5"
+
 CATEGORIES = ["politique", "international", "économie", "société", "faits divers",
               "sport", "culture", "sciences et tech", "santé", "environnement", "autre"]
 MAX_TAGS = 3
@@ -211,6 +220,19 @@ def embed(texts: list[str]) -> np.ndarray:
         _embedder = TextEmbedding(EMBED_MODEL, cache_dir=EMBED_CACHE)
     m = np.array(list(_embedder.embed(texts)), dtype=np.float32)
     return m / np.clip(np.linalg.norm(m, axis=1, keepdims=True), 1e-9, None)
+
+
+def filtrer_sources(articles: list[dict], ignorees: set[str]) -> tuple[list[dict], list[dict]]:
+    """Retire les articles dont toutes les versions (article et reprises) viennent de sources jamais gardées,
+    sauf un sur SOURCES_EXPLORATION (choisi par l'adresse : stable d'un passage à l'autre)."""
+    gardes, filtres = [], []
+    for a in articles:
+        if ignorees and all(m["domain"] in ignorees for m in [a] + a["mirrors"]) \
+                and int(hashlib.sha1(a["url"].encode()).hexdigest()[:8], 16) % SOURCES_EXPLORATION:
+            filtres.append(a)
+        else:
+            gardes.append(a)
+    return gardes, filtres
 
 
 def empreinte_connue(art: dict, connues: dict) -> tuple[dict | None, bool]:
@@ -453,6 +475,55 @@ def ask_claude(content: list[dict]) -> tuple[list[dict], dict]:
     return json.loads(text)["groups"], usage
 
 
+SYSTEM_TRI = """Tu fais le premier tri des articles pour un site qui suit les histoires dont la presse francophone parle le plus en ce moment. Un second modèle, plus coûteux, regroupera ensuite en histoires les articles que tu n'écartes pas : écarter un article d'actualité est bien plus grave que d'en laisser passer un sans intérêt.
+
+On te donne les titres des HISTOIRES DÉJÀ SUIVIES, puis les NOUVEAUX ARTICLES : identifiant, média, titre déduit de l'adresse, début du texte. Le texte est reconstitué automatiquement : il peut commencer au milieu d'une phrase ou contenir des répétitions.
+
+Écarte seulement les articles qui ne sont manifestement pas de l'actualité d'intérêt général :
+- programmes TV, horoscopes, jeux, promotions, pages d'achat ou de produit, petites annonces, recettes, conseils pratiques intemporels, guides, pages de service ou de rubrique ;
+- archives anciennes, directs et résultats sportifs de niveau local ou amateur ;
+- vie locale sans portée au-delà de la commune : fête, marché de Noël, exposition, spectacle, association, portrait, travaux, conseil municipal ordinaire.
+
+Ne l'écarte pas s'il se rapporte à une histoire déjà suivie, s'il rapporte un fait marquant (même local : accident grave, crime, catastrophe, décision de justice, grève), ou s'il relève de la politique, de l'international, de l'économie, des sciences, de la santé, de l'environnement ou du sport de haut niveau. Dans le doute, ne l'écarte pas.
+
+Réponds avec la liste des identifiants des articles à écarter (liste vide si aucun)."""
+
+SCHEMA_TRI = {
+    "type": "object",
+    "properties": {"ecarter": {"type": "array", "items": {"type": "integer"}}},
+    "required": ["ecarter"],
+    "additionalProperties": False,
+}
+
+
+def trier(articles: list[dict], threads: list[dict]) -> tuple[set[int], dict]:
+    """Premier tri par Haiku : indices (dans `articles`) à écarter, et consommation.
+    En cas d'échec, rien n'est écarté (tout part au modèle principal)."""
+    vide = {"tri_input_tokens": 0, "tri_output_tokens": 0}
+    if TRI_MODEL == "aucun" or not articles:
+        return set(), vide
+    suivies = "\n".join(f"- {t['title']}" for t in sorted(threads, key=lambda t: t["id"])) or "(aucune)"
+    prompt = f"HISTOIRES DÉJÀ SUIVIES :\n{suivies}\n\n{articles_texte(articles)}"
+    try:
+        resp = anthropic.Anthropic().messages.create(
+            model=TRI_MODEL,
+            max_tokens=8000,
+            system=SYSTEM_TRI,
+            messages=[{"role": "user", "content": prompt}],
+            output_config={"effort": "low", "format": {"type": "json_schema", "schema": SCHEMA_TRI}},
+        )
+        usage = {"tri_input_tokens": resp.usage.input_tokens, "tri_output_tokens": resp.usage.output_tokens}
+        if resp.stop_reason in ("refusal", "max_tokens"):
+            log(f"Tri {TRI_MODEL} sans résultat ({resp.stop_reason}) : rien d'écarté.")
+            return set(), usage
+        text = next(b.text for b in resp.content if b.type == "text")
+        ecarter = {i for i in json.loads(text)["ecarter"] if isinstance(i, int) and 0 <= i < len(articles)}
+        return ecarter, usage
+    except Exception as e:   # le tri n'est qu'une économie : en cas d'erreur, Sonnet voit tout
+        log(f"Tri {TRI_MODEL} indisponible ({str(e)[:300]}) : rien d'écarté.")
+        return set(), vide
+
+
 def clean_tags(tags: list[str]) -> list[str]:
     """Minuscules, espaces normalisés, sans doublon, sans catégorie ni sujet trop long."""
     out = []
@@ -585,6 +656,16 @@ def empreintes_connues(http: httpx.Client, fps: list[str]) -> dict[str, dict]:
     return out
 
 
+def sources_ignorees(http: httpx.Client) -> set[str]:
+    """Domaines jamais gardés (au moins SOURCES_MIN articles décidés)."""
+    try:
+        rows = rpc(http, "news_sources_ignorees", {"min_analyses": SOURCES_MIN})
+    except RuntimeError as e:   # base pas encore migrée : pas de filtre
+        log(f"Filtre par source indisponible : {e}")
+        return set()
+    return {r if isinstance(r, str) else next(iter(r.values())) for r in rows}
+
+
 def parse_ts(s: str) -> dt.datetime:
     return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
 
@@ -660,16 +741,20 @@ def main() -> int:
     known = known_urls(http, [r["url"] for r in rows])
     fresh = [r for r in rows if r["url"] not in known]
     articles = group_mirrors(fresh)
+    n_distincts = len(articles)
+    # Sources jamais gardées : leurs articles sont marqués vus sans être analysés
+    articles, filtres = filtrer_sources(articles, sources_ignorees(http))
     threads = rpc(http, "active_threads_v2", {"hours": ACTIVE_HOURS, "lim": MAX_THREADS})
-    log(f"{len(rows)} articles en français, {len(known)} déjà vus, "
-        f"{len(articles)} nouveaux articles distincts, {len(threads)} histoires actives")
+    filtres_txt = f" ({', '.join(sorted({a['domain'] for a in filtres})[:8])})" if filtres else ""
+    log(f"{len(rows)} articles en français, {len(known)} déjà vus, {n_distincts} nouveaux articles distincts "
+        f"dont {len(filtres)} de sources jamais gardées{filtres_txt}, {len(threads)} histoires actives")
 
     base = {
         "started_at": started.isoformat(),
         "window_start": window_start.isoformat(),
         "window_end": window_end.isoformat(),
         "source_files": [f[0] for f in selected],
-        "n_articles": len(articles),
+        "n_articles": n_distincts,
         "seen_urls": [r["url"] for r in fresh],
     }
 
@@ -683,6 +768,20 @@ def main() -> int:
     # Claude pour le reste
     connues = empreintes_connues(http, [m["_fp"] for a in articles for m in [a] + a["mirrors"]])
     routing = route_articles(articles, threads, connues)
+
+    # Premier tri (Haiku) : seulement les articles encore indécis — ni les sondes (déjà rattachées),
+    # ni les textes écartés devenus très repris (Sonnet doit les revoir)
+    candidats = [k for k in routing["to_claude"] if k not in routing["probes"] and k not in routing["deja_vus"]]
+    tri_ecartes, tri_usage = (set(), {"tri_input_tokens": 0, "tri_output_tokens": 0}) if DRY_RUN else \
+        trier([articles[k] for k in candidats], threads)
+    tri_ecartes = {candidats[i] for i in tri_ecartes}
+    if candidats and TRI_MODEL != "aucun" and not DRY_RUN:
+        exemples = " | ".join(f"{articles[k]['domain']} : {articles[k]['title_guess'][:60]}" for k in sorted(tri_ecartes)[:12])
+        log(f"Tri {TRI_MODEL} : {len(tri_ecartes)}/{len(candidats)} écarté(s), "
+            f"{tri_usage['tri_input_tokens']} tokens en entrée, {tri_usage['tri_output_tokens']} en sortie"
+            + (f" — {exemples}" if exemples else ""))
+    routing["to_claude"] = [k for k in routing["to_claude"] if k not in tri_ecartes]
+
     prompt_articles = [articles[k] for k in routing["to_claude"]]
     probe_of = {i: routing["probes"][k] for i, k in enumerate(routing["to_claude"]) if k in routing["probes"]}
     deja_vus = {i: routing["deja_vus"][k] for i, k in enumerate(routing["to_claude"]) if k in routing["deja_vus"]}
@@ -738,14 +837,18 @@ def main() -> int:
     # consommation du cache, et manifeste tel qu'envoyé (pour renvoyer les mêmes octets au passage suivant)
     # a = analysé à ce passage (Claude ou embeddings) ; les reprises et les textes déjà écartés sont aussi notés,
     # pour compter leurs parutions (un texte écarté très repris est réanalysé)
+    # Les textes écartés par le tri le sont comme par Claude : plus réanalysés, sauf s'ils deviennent très repris.
+    # d = domaine, pour les statistiques par source (articles décidés / gardés)
     analyses = [a for i, a in enumerate(prompt_articles) if i not in ignored]
     analyses += [articles[k] for ks in routing["auto"].values() for k in ks]
+    analyses += [articles[k] for k in tri_ecartes]
     revus = [articles[k] for k in routing["ecartes"]] + [articles[k] for ks in routing["reprises"].values() for k in ks]
     apres = {
         "run_id": run_id,
         "cache_read_tokens": usage.get("cache_read_tokens", 0),
         "cache_write_tokens": usage.get("cache_write_tokens", 0),
-        "empreintes": [{"u": m["url"], "e": m["_fp"], "s": m["_slug"], "a": flag}
+        **tri_usage,
+        "empreintes": [{"u": m["url"], "e": m["_fp"], "s": m["_slug"], "d": m["domain"], "a": flag}
                        for groupe, flag in ((analyses, True), (revus, False))
                        for a in groupe for m in [a] + a["mirrors"]],
     }
