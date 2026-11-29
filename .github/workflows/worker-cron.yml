@@ -49,5 +49,6 @@ jobs:
           CLAUDE_EFFORT: ${{ vars.CLAUDE_EFFORT }}
           WINDOW_MINUTES: ${{ vars.WINDOW_MINUTES }}
           ACTIVE_HOURS: ${{ vars.ACTIVE_HOURS }}
+          MANIFESTE_HEURES: ${{ vars.MANIFESTE_HEURES }}
           AUTO_ATTACH: ${{ vars.AUTO_ATTACH }}
           EMBED_CACHE: .cache/fastembed

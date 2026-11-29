@@ -18,13 +18,15 @@ GitHub Actions (toutes les 15 min)                Supabase (Postgres)           
 - Source : [openalphalab/gdelt-news](https://huggingface.co/datasets/openalphalab/gdelt-news), texte reconstitué depuis GDELT Web News NGrams 3.0.
 - **Histoires persistantes** : chaque passage envoie à Claude les nouveaux articles et les histoires actives des 6 dernières heures. Il rattache les articles aux histoires existantes (et met leur résumé à jour si un fait nouveau apparaît) ou crée de nouvelles histoires.
 - **Pas de double traitement** : les adresses déjà vues (`seen_urls`) ne sont jamais renvoyées à Claude.
+- **Empreintes** (`news_empreintes`) : l'empreinte du début du texte de chaque article traité est gardée 7 jours avec son résultat (histoire, ou écarté). Le même texte publié plus tard sous une autre adresse (reprise d'agence, autre titre du même groupe) suit l'histoire de sa première version sans repasser par Claude, comme reprise syndiquée (affichée, hors score) ; un texte déjà écarté, sous le même slug, est ignoré. Une empreinte qui a donné deux résultats différents (bandeau ou chapô commun à plusieurs articles) est marquée ambiguë et n'est plus utilisée ; sous un autre slug, l'article doit en plus ressembler à l'histoire (embeddings ≥ 0,45).
+- **Manifeste et journal** (`news_manifestes`) : les histoires suivies (jusqu'à 80, avec les sujets de la semaine) sont envoyées à Claude sous forme d'un manifeste figé, suivi d'un journal qui ne s'allonge que de ce qui a changé (nouvelles histoires, nouveau titre, catégorie, sujets, évolutions, repérés par empreintes). Ces octets sont identiques d'un passage à l'autre : ils sont lus dans le cache de prompt (1 h, ~5 % du prix normal) et seuls la nouvelle entrée de journal et les articles sont facturés en plus. Le manifeste est reconstruit au bout de `MANIFESTE_HEURES`, après 40 entrées de journal, si le modèle change, ou si aucun appel n'a eu lieu depuis 55 min (cache expiré). `runs.input_tokens` ne compte plus que la part au plein tarif ; `cache_read_tokens` et `cache_write_tokens` donnent le reste.
 - **Classement** (`trending`) : somme, sur les médias ayant écrit leur propre article sur l'histoire ces 3 dernières heures, d'un poids qui va de 1 (article de moins de 30 min) à 0,25 (fin de fenêtre). Les reprises syndiquées sont affichées mais ne comptent pas dans le score.
 - Seuls de courts extraits (320 caractères) sont stockés, et ils ne sont pas exposés publiquement.
 - **Rien n'est écrasé** : chaque titre et résumé est conservé dans `thread_versions` (trigger sur `threads`). Le site affiche l'historique des versions.
 - **Site** : « En ce moment » (rpc `top_stories`, 10 histoires) puis le fil complet de toutes les histoires (rpc `feed`, pagination par curseur, défilement infini). Le rafraîchissement automatique ne touche pas au fil : un bouton signale les histoires mises à jour.
 - **Rubriques et sujets** : Claude attribue à chaque histoire une catégorie et 1 à 3 sujets de fond (`threads.tags`, par exemple « droits de douane »), en réutilisant à l'identique les sujets déjà employés dans la semaine, qui lui sont rappelés. « Sujets de la semaine » (rpc `week_topics`) liste les sujets portés par au moins deux histoires sur 7 jours. `top_stories` et `feed` acceptent les filtres facultatifs `cat` et `tag`, repris dans l'adresse du site (`?cat=économie`, `?tag=droits de douane`).
 - Migrations SQL récentes : `supabase/migrations/`.
-- Un seul appel à Claude par passage : tous les nouveaux articles de la fenêtre (jusqu'à 400) et les histoires actives sont envoyés ensemble.
+- Un seul appel à Claude par passage : les nouveaux articles de la fenêtre (jusqu'à 400) qui ne sont ni des reprises connues par empreinte ni rattachés automatiquement par embeddings, avec le manifeste et son journal.
 - Les tables `stories` / `story_articles`, la vue `latest_stories` et la fonction `trending` (utilisée par `top_stories`) datent des premières versions ; les deux premières ne sont plus alimentées.
 
 ## API de veille tech & science (`supabase/functions/news-api`)
@@ -64,6 +66,7 @@ curl -H "x-api-key: $ZN_KEY" ".../news-api/topics/informatique-quantique/digest?
 | `CLAUDE_EFFORT` | variable, facultatif | Défaut `medium` (`low` pour réduire le coût) |
 | `WINDOW_MINUTES` | variable, facultatif | Défaut `15` |
 | `ACTIVE_HOURS` | variable, facultatif | Défaut `6` : ancienneté maximale des histoires proposées au rattachement |
+| `MANIFESTE_HEURES` | variable, facultatif | Défaut `6` : durée de vie d'un manifeste avant reconstruction |
 
 ## Tester en local
 

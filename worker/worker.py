@@ -4,9 +4,14 @@ Toutes les 15 min (GitHub Actions) :
 1. liste les derniers fichiers GDELT publiés sur Hugging Face (openalphalab/gdelt-news)
 2. lit les articles en français avec DuckDB et écarte les adresses déjà traitées
 3. regroupe les reprises d'un même article (titres d'un même groupe de presse)
-4. envoie à Claude les nouveaux articles et les histoires déjà suivies : il rattache chaque
-   article à une histoire existante (en mettant son résumé à jour) ou crée une nouvelle histoire
-5. enregistre le résultat dans Supabase (fonction ingest_run_v2)
+4. empreintes : un texte déjà traité lors d'un passage précédent (même début de texte sous une autre
+   adresse) suit l'histoire de sa première version sans repasser par Claude
+5. embeddings : rattachement automatique des articles évidents
+6. envoie à Claude le reste des articles avec le MANIFESTE des histoires suivies et son JOURNAL :
+   le manifeste et le journal sont renvoyés à l'identique d'un passage à l'autre (seul le journal
+   s'allonge de ce qui a changé), ce qui permet la mise en cache du prompt ; Claude rattache chaque
+   article à une histoire existante (en notant l'évolution) ou crée une nouvelle histoire
+7. enregistre le résultat dans Supabase (fonctions ingest_run_v2 puis news_apres_run)
 
 Variables d'environnement :
   SUPABASE_URL, SUPABASE_SECRET_KEY   (obligatoires)
@@ -14,6 +19,7 @@ Variables d'environnement :
   HF_TOKEN                            (facultatif, évite les limites de débit Hugging Face)
   CLAUDE_MODEL   (défaut claude-opus-5-5)   CLAUDE_EFFORT (défaut medium)
   WINDOW_MINUTES (défaut 15)                ACTIVE_HOURS (défaut 6 : histoires proposées au rattachement)
+  MANIFESTE_HEURES (défaut 6 : durée de vie d'un manifeste avant reconstruction)
   DRY_RUN=1 : lit GDELT et les histoires actives, affiche le prompt, n'appelle pas Claude et n'écrit rien
 """
 
@@ -45,8 +51,15 @@ WINDOW = dt.timedelta(minutes=int(os.environ.get("WINDOW_MINUTES") or 15))
 ACTIVE_HOURS = int(os.environ.get("ACTIVE_HOURS") or 6)
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 MAX_ARTICLES = 400
-MAX_THREADS = 40
+MAX_THREADS = 80        # histoires actives lues : rattachement automatique et manifeste (mis en cache, donc peu coûteux)
 SNIPPET_CHARS = 320
+
+# Manifeste et mise en cache du prompt (cache d'une heure : un passage toutes les 15 min le garde chaud ;
+# lecture facturée ~5 % du prix normal, écriture 2 fois le prix normal)
+MANIFESTE_HEURES = float(os.environ.get("MANIFESTE_HEURES") or 6)   # au-delà, manifeste reconstruit
+CACHE_MINUTES = 55       # sans appel depuis plus longtemps, le cache a expiré : autant repartir d'un manifeste neuf
+JOURNAL_MAX = 40         # entrées de journal avant reconstruction
+CACHE = {"type": "ephemeral", "ttl": "1h"}
 
 # Embeddings (modèle libre, exécuté dans le worker) — seuils calibrés sur les histoires réelles :
 # article ↔ bonne histoire ≈ 0,68 (médiane), article ↔ meilleure mauvaise histoire ≈ 0,36
@@ -54,7 +67,7 @@ EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 EMBED_CACHE = os.environ.get("EMBED_CACHE") or None
 AUTO_ATTACH = float(os.environ.get("AUTO_ATTACH") or 0.65)   # rattachement sans Claude au-dessus de ce score…
 AUTO_MARGIN = 0.10                                           # …et avec cette avance sur la 2e histoire
-SHORTLIST = 0.35                                             # histoires proposées à Claude
+EMPREINTE_SIM = 0.45     # texte déjà vu sous un autre slug : rattaché à la même histoire si l'article lui ressemble assez
 
 CATEGORIES = ["politique", "international", "économie", "société", "faits divers",
               "sport", "culture", "sciences et tech", "santé", "environnement", "autre"]
@@ -64,6 +77,12 @@ KNOWN_TAGS = 80   # sujets de la semaine rappelés à Claude pour qu'il les réu
 
 def log(*args):
     print(*args, file=sys.stderr, flush=True)
+
+
+def empreinte(*parts) -> str:
+    """Empreinte courte et stable (même calcul d'un passage à l'autre)."""
+    brut = json.dumps(parts, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha1(brut.encode("utf-8")).hexdigest()[:12]
 
 
 # --------------------------------------------------------------------------- Hugging Face
@@ -156,7 +175,8 @@ def load_rows(paths: list[Path]) -> list[dict]:
             "snippet": clean[:SNIPPET_CHARS],
             "observed_at": date,
             "_slug": slug,
-            "_fp": hashlib.sha1(strip_accents(clean[:400].lower()).encode()).hexdigest(),
+            # empreinte du texte : regroupe les reprises dans le passage et, enregistrée en base, d'un passage à l'autre
+            "_fp": hashlib.sha1(strip_accents(clean[:400].lower()).encode()).hexdigest()[:16],
         })
     return out
 
@@ -190,44 +210,63 @@ def embed(texts: list[str]) -> np.ndarray:
     return m / np.clip(np.linalg.norm(m, axis=1, keepdims=True), 1e-9, None)
 
 
-def route_articles(articles: list[dict], threads: list[dict]) -> dict:
-    """Répartit les articles : rattachement automatique, sonde pour Claude, ou décision par Claude."""
-    out = {"auto": {}, "probes": {}, "to_claude": list(range(len(articles))), "threads": threads[:MAX_THREADS]}
-    if not articles or not threads:
-        return out
-    A = embed([f"{a['title_guess']}. {a['snippet']}" for a in articles])
-    T = embed([f"{t['title']}. {t['summary']}" for t in threads])
-    S = A @ T.T
+def empreinte_connue(art: dict, connues: dict) -> tuple[dict | None, bool]:
+    """Résultat d'un passage précédent pour ce texte (l'article ou l'une de ses reprises) ; True si même slug."""
+    for m in [art] + art["mirrors"]:
+        hit = connues.get(m["_fp"])
+        if hit:
+            return hit, hit["slug"] == m["_slug"]
+    return None, False
 
+
+def route_articles(articles: list[dict], threads: list[dict], connues: dict | None = None) -> dict:
+    """Répartit les articles :
+    - reprises : texte déjà traité lors d'un passage précédent → même histoire, sans Claude ;
+    - ecartes  : texte déjà écarté par Claude (même empreinte et même slug) → ignoré ;
+    - auto     : rattachement automatique par embeddings ;
+    - to_claude (dont les sondes) : décision par Claude."""
+    connues = connues or {}
+    S = None
+    if articles and threads:
+        A = embed([f"{a['title_guess']}. {a['snippet']}" for a in articles])
+        T = embed([f"{t['title']}. {t['summary']}" for t in threads])
+        S = A @ T.T
+    col = {t["id"]: j for j, t in enumerate(threads)}
+
+    reprises: dict[int, list[int]] = {}
+    ecartes: list[int] = []
     auto: dict[int, list[int]] = {}
     rest = []
-    for k in range(len(articles)):
-        order = np.argsort(-S[k])
-        best = S[k, order[0]]
-        second = S[k, order[1]] if len(order) > 1 else 0.0
-        if best >= AUTO_ATTACH and best - second >= AUTO_MARGIN:
-            auto.setdefault(int(order[0]), []).append(k)
-        else:
-            rest.append(k)
+    for k, art in enumerate(articles):
+        hit, meme_slug = empreinte_connue(art, connues)
+        if hit:
+            tid = hit["thread_id"]
+            if tid is None and meme_slug:
+                ecartes.append(k)
+                continue
+            # histoire encore suivie, et même slug ou article assez proche d'elle (évite les textes d'habillage communs)
+            if tid in col and (meme_slug or (S is not None and S[k, col[tid]] >= EMPREINTE_SIM)):
+                reprises.setdefault(tid, []).append(k)
+                continue
+        if S is not None:
+            order = np.argsort(-S[k])
+            best = S[k, order[0]]
+            second = S[k, order[1]] if len(order) > 1 else 0.0
+            if best >= AUTO_ATTACH and best - second >= AUTO_MARGIN:
+                auto.setdefault(int(order[0]), []).append(k)
+                continue
+        rest.append(k)
 
     # Une sonde par histoire complétée automatiquement : l'article le plus éloigné du résumé,
     # le plus susceptible d'apporter un fait nouveau (Claude rédige alors l'évolution)
     probes = {min(ks, key=lambda k: S[k, j]): j for j, ks in auto.items()}
-    seen_by_claude = rest + list(probes)
-
-    # Histoires proposées à Claude : proches d'au moins un article qu'il verra
-    if seen_by_claude:
-        best_per_thread = S[seen_by_claude].max(axis=0)
-        keep = [j for j in np.argsort(-best_per_thread) if best_per_thread[j] >= SHORTLIST or j in probes.values()]
-    else:
-        keep = []
-    out.update(
-        auto={threads[j]["id"]: ks for j, ks in auto.items()},
-        probes={k: threads[j]["id"] for k, j in probes.items()},
-        to_claude=sorted(seen_by_claude),
-        threads=[threads[j] for j in keep[:MAX_THREADS]],
-    )
-    return out
+    return {
+        "reprises": reprises,
+        "ecartes": ecartes,
+        "auto": {threads[j]["id"]: ks for j, ks in auto.items()},
+        "probes": {k: threads[j]["id"] for k, j in probes.items()},
+        "to_claude": sorted(rest + list(probes)),
+    }
 
 
 def public_fields(a: dict) -> dict:
@@ -239,8 +278,8 @@ def public_fields(a: dict) -> dict:
 SYSTEM = f"""Tu es secrétaire de rédaction pour un site qui suit les histoires dont la presse francophone parle le plus en ce moment.
 
 On te donne :
-- les SUJETS DÉJÀ UTILISÉS CETTE SEMAINE, avec le nombre d'histoires qui les portent ;
-- les HISTOIRES DÉJÀ SUIVIES ces dernières heures (identifiant, catégorie, sujets, titre, résumé abrégé, évolutions déjà connues) ;
+- le MANIFESTE, établi il y a quelques heures au plus : les SUJETS DÉJÀ UTILISÉS CETTE SEMAINE, avec le nombre d'histoires qui les portent, puis les HISTOIRES DÉJÀ SUIVIES (identifiant, catégorie, sujets, titre, résumé abrégé, évolutions déjà connues) ;
+- le JOURNAL, éventuellement vide : dans l'ordre, les histoires créées depuis le manifeste et les changements survenus depuis sur les histoires suivies. Une histoire du journal est une histoire déjà suivie, au même titre que celles du manifeste. Un nouveau titre, une catégorie ou des sujets indiqués dans le journal remplacent ceux du manifeste ; une évolution s'ajoute aux évolutions déjà connues ;
 - les NOUVEAUX ARTICLES repérés par GDELT ces 15 dernières minutes : identifiant, média, titre déduit de l'URL, début du texte. Le texte est reconstitué automatiquement : il peut commencer au milieu d'une phrase, être dans le désordre ou contenir des répétitions.
 
 Ta tâche :
@@ -293,36 +332,89 @@ SCHEMA = {
 }
 
 
-def build_prompt(articles: list[dict], threads: list[dict], probe_of: dict[int, int] | None = None,
-                 known_tags: list[dict] | None = None) -> str:
-    """probe_of : index dans `articles` → histoire à laquelle l'article est déjà rattaché.
+def thread_line(t: dict) -> str:
+    tags = f" [sujets : {', '.join(t['tags'])}]" if t.get("tags") else ""
+    line = f"[#{t['id']}] ({t['category']}){tags} {t['title']} — {t['summary']}"
+    if t.get("updates"):
+        line += "\n    Évolutions déjà connues : " + " | ".join(t["updates"])
+    return line
+
+
+def etat_histoire(t: dict) -> dict:
+    """Ce que le manifeste (ou le journal) dit d'une histoire, sous forme d'empreintes."""
+    return {"titre": empreinte(t["title"]), "cat": t["category"], "sujets": sorted(t.get("tags") or []),
+            "evol": sorted({empreinte(u) for u in t.get("updates") or []})}
+
+
+def construire_manifeste(threads: list[dict], known_tags: list[dict], quand: dt.datetime) -> tuple[str, dict]:
+    """Texte figé du manifeste (histoires par identifiant croissant) et état correspondant.
     known_tags : sujets de la semaine ({tag, n_threads}), à réutiliser à l'identique."""
+    ordre = sorted(threads, key=lambda t: t["id"])
+    tags = ", ".join(f"{k['tag']} ({k['n_threads']})" for k in known_tags) or "(aucun)"
+    texte = (f"MANIFESTE DU {quand:%d/%m/%Y %H:%M} UTC\n\nSUJETS DÉJÀ UTILISÉS CETTE SEMAINE :\n{tags}\n\n"
+             "HISTOIRES DÉJÀ SUIVIES :\n" + ("\n".join(thread_line(t) for t in ordre) or "(aucune)"))
+    return texte, {str(t["id"]): etat_histoire(t) for t in ordre}
+
+
+def journal_depuis(etat: dict, threads: list[dict], quand: dt.datetime) -> tuple[str, dict]:
+    """Entrée de journal : ce qui a changé depuis l'état connu (nouvelles histoires, titre, catégorie,
+    sujets, évolutions). Chaîne vide si rien n'a changé. Retourne aussi le nouvel état."""
+    etat = dict(etat)
+    lignes = []
+    for t in sorted(threads, key=lambda t: t["id"]):
+        k, apres = str(t["id"]), etat_histoire(t)
+        avant = etat.get(k)
+        if avant is None:
+            lignes.append(thread_line(t))
+        else:
+            parts = []
+            if avant.get("titre") != apres["titre"]:
+                parts.append(f"nouveau titre : {t['title']}")
+            if avant.get("cat") != apres["cat"]:
+                parts.append(f"catégorie : {t['category']}")
+            if avant.get("sujets") != apres["sujets"]:
+                parts.append("sujets : " + (", ".join(t.get("tags") or []) or "(aucun)"))
+            connues = set(avant.get("evol") or [])
+            # les évolutions arrivent de la plus récente à la plus ancienne : on les note dans l'ordre chronologique
+            parts += [f"évolution : {u}" for u in reversed(t.get("updates") or []) if empreinte(u) not in connues]
+            if parts:
+                lignes.append(f"[#{t['id']}] " + " ; ".join(parts))
+            apres["evol"] = sorted(connues | set(apres["evol"]))
+        etat[k] = apres
+    if not lignes:
+        return "", etat
+    return f"JOURNAL DU {quand:%d/%m/%Y %H:%M} UTC :\n" + "\n".join(lignes), etat
+
+
+def articles_texte(articles: list[dict], probe_of: dict[int, int] | None = None) -> str:
+    """probe_of : index dans `articles` → histoire à laquelle l'article est déjà rattaché."""
     probe_of = probe_of or {}
-    def thread_line(t: dict) -> str:
-        tags = f" [sujets : {', '.join(t['tags'])}]" if t.get("tags") else ""
-        line = f"[#{t['id']}] ({t['category']}){tags} {t['title']} — {t['summary']}"
-        if t.get("updates"):
-            line += "\n    Évolutions déjà connues : " + " | ".join(t["updates"])
-        return line
-    known = "\n".join(thread_line(t) for t in threads) or "(aucune)"
     lines = []
     for i, a in enumerate(articles):
         extra = f" (+{len(a['mirrors'])} reprises)" if a["mirrors"] else ""
         if i in probe_of:
             extra += f" (déjà rattaché à #{probe_of[i]} : indique seulement s'il apporte un fait nouveau)"
         lines.append(f"[{i}] {a['domain']}{extra} | {a['title_guess']} | {a['snippet']}")
-    tags = ", ".join(f"{k['tag']} ({k['n_threads']})" for k in known_tags or []) or "(aucun)"
-    return (f"SUJETS DÉJÀ UTILISÉS CETTE SEMAINE :\n{tags}\n\n"
-            f"HISTOIRES DÉJÀ SUIVIES :\n{known}\n\nNOUVEAUX ARTICLES :\n" + "\n".join(lines))
+    return "NOUVEAUX ARTICLES :\n" + "\n".join(lines)
 
 
-def ask_claude(prompt: str) -> tuple[list[dict], dict]:
+def prompt_blocks(manifeste: str, journal: list[str], articles: str, cache: bool) -> list[dict]:
+    """Manifeste puis journal (identiques au passage précédent, plus l'entrée du jour), puis les articles.
+    Deux points de cache : fin du manifeste (toujours relu) et fin du journal (relu au passage suivant)."""
+    blocks = [{"type": "text", "text": manifeste}] + [{"type": "text", "text": j} for j in journal]
+    if cache:
+        blocks[0]["cache_control"] = CACHE
+        blocks[-1]["cache_control"] = CACHE
+    return blocks + [{"type": "text", "text": articles}]
+
+
+def ask_claude(content: list[dict]) -> tuple[list[dict], dict]:
     client = anthropic.Anthropic()
     params = dict(
         model=MODEL,
         max_tokens=16000,
-        system=SYSTEM,
-        messages=[{"role": "user", "content": prompt}],
+        system=[{"type": "text", "text": SYSTEM}],
+        messages=[{"role": "user", "content": content}],
         output_config={"effort": EFFORT, "format": {"type": "json_schema", "schema": SCHEMA}},
     )
     try:
@@ -334,8 +426,11 @@ def ask_claude(prompt: str) -> tuple[list[dict], dict]:
         log(f"Repli serveur non accepté pour {MODEL} ({e.message}) : appel standard.")
         resp = client.messages.create(**params)
 
-    usage = {"model": resp.model, "input_tokens": resp.usage.input_tokens,
-             "output_tokens": resp.usage.output_tokens}
+    u = resp.usage
+    # input_tokens : tokens au plein tarif ; le reste du prompt est lu dans le cache ou y est écrit
+    usage = {"model": resp.model, "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
+             "cache_read_tokens": getattr(u, "cache_read_input_tokens", None) or 0,
+             "cache_write_tokens": getattr(u, "cache_creation_input_tokens", None) or 0}
     if resp.stop_reason == "refusal":
         raise RuntimeError("Claude a refusé la requête")
     if resp.stop_reason == "max_tokens":
@@ -354,9 +449,10 @@ def clean_tags(tags: list[str]) -> list[str]:
     return out[:MAX_TAGS]
 
 
-def build_groups(raw: list[dict], articles: list[dict], threads: list[dict]) -> list[dict]:
-    """Valide la réponse : identifiants connus, chaque article dans un seul groupe."""
-    known_ids = {t["id"] for t in threads}
+def build_groups(raw: list[dict], articles: list[dict], known_ids: set[int],
+                 ignored: set[int] | None = None) -> list[dict]:
+    """Valide la réponse : identifiants connus (manifeste, journal, histoires actives), chaque article
+    dans un seul groupe. `ignored` reçoit les articles d'un groupe inexploitable."""
     used, groups = set(), []
     for g in raw:
         ids = [i for i in dict.fromkeys(g["article_ids"]) if 0 <= i < len(articles) and i not in used]
@@ -372,6 +468,8 @@ def build_groups(raw: list[dict], articles: list[dict], threads: list[dict]) -> 
         if not thread_id and not (title and summary):
             # Nouvelle histoire incomplète : on ne peut pas l'afficher, on l'ignore
             log(f"  ! groupe ignoré (nouvelle histoire sans titre ou résumé) : {g['article_ids']}")
+            if ignored is not None:
+                ignored.update(ids)
             continue
         groups.append({
             "thread_id": thread_id,
@@ -390,24 +488,37 @@ def members_of(art: dict) -> list[dict]:
            [{"url": m["url"], "mirror": True, "_a": m} for m in art["mirrors"]]
 
 
-def merge_auto(groups: list[dict], auto: dict[int, list[int]], articles: list[dict], threads: list[dict]) -> list[dict]:
-    """Ajoute les rattachements automatiques ; ils priment si Claude a placé une sonde ailleurs."""
-    owner = {a_url["url"]: tid for tid, ks in auto.items() for k in ks for a_url in members_of(articles[k])}
+def merge_auto(groups: list[dict], auto: dict[int, list[int]], articles: list[dict], threads: list[dict],
+               reprises: dict[int, list[int]] | None = None) -> list[dict]:
+    """Ajoute les rattachements automatiques (embeddings) et les reprises (empreinte connue) ; ils priment
+    si Claude a placé une sonde ailleurs. Une reprise d'un texte déjà publié est une reprise syndiquée :
+    affichée, mais elle ne compte pas dans le score (mirror)."""
+    reprises = reprises or {}
+    def membres(tid: int, k: int) -> list[dict]:
+        ms = members_of(articles[k])
+        return [dict(m, mirror=True) for m in ms] if k in reprises.get(tid, []) else ms
+
+    sources = [(tid, ks) for tid, ks in auto.items()] + [(tid, ks) for tid, ks in reprises.items()]
+    owner = {m["url"]: tid for tid, ks in sources for k in ks for m in members_of(articles[k])}
     for g in groups:   # retire des autres groupes les articles déjà rattachés automatiquement
         g["members"] = [m for m in g["members"] if owner.get(m["url"], g["thread_id"]) == g["thread_id"]]
     groups = [g for g in groups if g["members"]]
     by_thread = {g["thread_id"]: g for g in groups if g["thread_id"]}
     category = {t["id"]: t["category"] for t in threads}
-    for tid, ks in auto.items():
+    for tid, ks in sources:
         g = by_thread.get(tid)
         if g is None:
-            # tags vides : la base conserve les sujets de l'histoire
-            g = {"thread_id": tid, "title": "", "summary": "", "update": "", "category": category.get(tid, "autre"),
+            # titre, tags et catégorie vides : la base conserve ceux de l'histoire
+            g = {"thread_id": tid, "title": "", "summary": "", "update": "", "category": category.get(tid, ""),
                  "tags": [], "members": [], "auto": True}
             groups.append(g)
             by_thread[tid] = g
         present = {m["url"] for m in g["members"]}
-        g["members"] += [m for k in ks for m in members_of(articles[k]) if m["url"] not in present]
+        for k in ks:
+            for m in membres(tid, k):
+                if m["url"] not in present:
+                    g["members"].append(m)
+                    present.add(m["url"])
     return groups
 
 
@@ -445,6 +556,64 @@ def known_urls(http: httpx.Client, urls: list[str]) -> set[str]:
         for row in rpc(http, "known_urls", {"urls": urls[i:i + 500]}):
             known.add(row if isinstance(row, str) else next(iter(row.values())))
     return known
+
+
+def empreintes_connues(http: httpx.Client, fps: list[str]) -> dict[str, dict]:
+    """Empreintes déjà traitées (3 derniers jours, non ambiguës) : {empreinte: {slug, thread_id}}."""
+    fps = sorted(set(fps))
+    out = {}
+    try:
+        for i in range(0, len(fps), 500):
+            for row in rpc(http, "news_empreintes_connues", {"liste": fps[i:i + 500]}):
+                out[row["empreinte"]] = row
+    except RuntimeError as e:   # base pas encore migrée : on continue sans empreintes
+        log(f"Empreintes indisponibles : {e}")
+    return out
+
+
+def parse_ts(s: str) -> dt.datetime:
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def preparer_manifeste(http: httpx.Client, threads: list[dict], now: dt.datetime) -> dict:
+    """Manifeste à envoyer : le courant, prolongé d'une entrée de journal, ou un nouveau.
+    Retourne {id (None si nouveau), texte, journal (textes déjà enregistrés), ajout, etat, cache, persister}."""
+    try:
+        rows = rpc(http, "news_manifeste_courant", {})
+        persister = True
+    except RuntimeError as e:   # base pas encore migrée : prompt complet, sans cache
+        log(f"Manifeste indisponible ({e}) : prompt sans mise en cache.")
+        rows, persister = [], False
+    m = rows[0] if rows else None
+
+    raison = None
+    if m is None:
+        raison = "premier manifeste"
+    elif m.get("modele") != MODEL:
+        raison = f"modèle changé ({m.get('modele')} → {MODEL})"
+    elif now - parse_ts(m["cree_le"]) > dt.timedelta(hours=MANIFESTE_HEURES):
+        raison = f"manifeste de plus de {MANIFESTE_HEURES:g} h"
+    elif now - parse_ts(m["utilise_le"]) > dt.timedelta(minutes=CACHE_MINUTES):
+        raison = "cache expiré"
+    elif len(m["journal"] or []) >= JOURNAL_MAX:
+        # pas de limite de taille : relire le journal en cache coûte bien moins que réécrire un manifeste
+        raison = "journal plein"
+
+    if raison is None:
+        ajout, etat = journal_depuis(m["etat"] or {}, threads, now)
+        return {"id": m["id"], "texte": m["texte"], "journal": [j["texte"] for j in m["journal"] or []],
+                "ajout": ajout, "etat": etat, "cache": True, "persister": persister,
+                "info": f"manifeste n°{m['id']} + {len(m['journal'] or [])} entrée(s) de journal"
+                        + (" + 1 nouvelle" if ajout else "")}
+
+    try:
+        known_tags = rpc(http, "week_topics", {"days": 7, "lim": KNOWN_TAGS, "min_threads": 1})
+    except RuntimeError as e:   # base pas encore migrée : on continue sans sujets connus
+        log(f"Sujets de la semaine indisponibles : {e}")
+        known_tags = []
+    texte, etat = construire_manifeste(threads, known_tags, now)
+    return {"id": None, "texte": texte, "journal": [], "ajout": "", "etat": etat, "cache": persister,
+            "persister": persister, "info": f"nouveau manifeste ({raison}), {len(threads)} histoires"}
 
 
 # --------------------------------------------------------------------------- Main
@@ -496,39 +665,50 @@ def main() -> int:
         log("Aucun nouvel article.")
         return 0
 
-    # Embeddings : rattachement automatique des articles évidents, Claude pour le reste
-    routing = route_articles(articles, threads)
+    # Empreintes : textes déjà traités lors d'un passage précédent ; embeddings : articles évidents ;
+    # Claude pour le reste
+    connues = empreintes_connues(http, [m["_fp"] for a in articles for m in [a] + a["mirrors"]])
+    routing = route_articles(articles, threads, connues)
     prompt_articles = [articles[k] for k in routing["to_claude"]]
     probe_of = {i: routing["probes"][k] for i, k in enumerate(routing["to_claude"]) if k in routing["probes"]}
     n_auto = sum(len(ks) for ks in routing["auto"].values())
-    log(f"Embeddings : {n_auto} article(s) rattaché(s) automatiquement à {len(routing['auto'])} histoire(s), "
-        f"{len(prompt_articles)} envoyé(s) à Claude (dont {len(probe_of)} sonde(s)), "
-        f"{len(routing['threads'])}/{len(threads)} histoires proposées")
-    try:
-        known_tags = rpc(http, "week_topics", {"days": 7, "lim": KNOWN_TAGS, "min_threads": 1})
-    except RuntimeError as e:   # base pas encore migrée : on continue sans sujets connus
-        log(f"Sujets de la semaine indisponibles : {e}")
-        known_tags = []
-    prompt = build_prompt(prompt_articles, routing["threads"], probe_of, known_tags)
+    n_rep = sum(len(ks) for ks in routing["reprises"].values())
+    log(f"Empreintes : {n_rep} texte(s) déjà traité(s) rattaché(s) à {len(routing['reprises'])} histoire(s), "
+        f"{len(routing['ecartes'])} déjà écarté(s) ; embeddings : {n_auto} article(s) rattaché(s) automatiquement "
+        f"à {len(routing['auto'])} histoire(s) ; {len(prompt_articles)} envoyé(s) à Claude (dont {len(probe_of)} sonde(s))")
+
+    manif, content = None, []
+    if prompt_articles:
+        manif = preparer_manifeste(http, threads, started)
+        journal = manif["journal"] + ([manif["ajout"]] if manif["ajout"] else [])
+        texte_articles = articles_texte(prompt_articles, probe_of)
+        content = prompt_blocks(manif["texte"], journal, texte_articles, manif["cache"])
+        log(f"Prompt : {manif['info']} — manifeste {len(manif['texte']):,} car., "
+            f"journal {sum(map(len, journal)):,} car. (dont {len(manif['ajout']):,} nouveaux), "
+            f"articles {len(texte_articles):,} car.")
 
     if DRY_RUN:
-        log(f"DRY_RUN : prompt de {len(prompt):,} caractères. Aperçu :\n{prompt[:2500]}")
+        if content:
+            apercu = "\n\n".join(b["text"] for b in content)
+            log(f"DRY_RUN : prompt de {len(apercu):,} caractères. Aperçu :\n{apercu[:2500]}\n…\n{apercu[-1500:]}")
         return 0
 
-    usage = {"model": MODEL, "input_tokens": 0, "output_tokens": 0}
+    usage = {"model": MODEL, "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
     raw = []
     if prompt_articles:
         try:
-            raw, usage = ask_claude(prompt)
+            raw, usage = ask_claude(content)
         except Exception as e:  # trace de l'échec en base (sans marquer les articles comme vus), puis échec du job
             rpc(http, "ingest_run_v2", {"payload": {**base, "seen_urls": [], "status": "error",
                                                     "error": str(e)[:1000], "model": MODEL, "groups": []}})
             raise
     else:
-        log("Tous les articles ont été rattachés automatiquement : aucun appel à Claude.")
+        log("Tous les articles ont été rattachés sans Claude : aucun appel.")
 
-    groups = build_groups(raw, prompt_articles, routing["threads"])
-    groups = merge_auto(groups, routing["auto"], articles, threads)
+    known_ids = {t["id"] for t in threads} | ({int(k) for k in manif["etat"]} if manif else set())
+    ignored: set[int] = set()
+    groups = build_groups(raw, prompt_articles, known_ids, ignored)
+    groups = merge_auto(groups, routing["auto"], articles, threads, routing["reprises"])
     payload = {
         **base, **usage, "status": "ok",
         "articles": [public_fields(m["_a"]) for g in groups for m in g["members"]],
@@ -538,22 +718,46 @@ def main() -> int:
     }
     run_id = rpc(http, "ingest_run_v2", {"payload": payload})
 
+    # Après l'enregistrement : empreintes des textes traités (l'histoire est retrouvée en base par l'adresse),
+    # consommation du cache, et manifeste tel qu'envoyé (pour renvoyer les mêmes octets au passage suivant)
+    traites = [a for i, a in enumerate(prompt_articles) if i not in ignored]
+    traites += [articles[k] for ks in routing["auto"].values() for k in ks]
+    apres = {
+        "run_id": run_id,
+        "cache_read_tokens": usage.get("cache_read_tokens", 0),
+        "cache_write_tokens": usage.get("cache_write_tokens", 0),
+        "empreintes": [{"u": m["url"], "e": m["_fp"], "s": m["_slug"]} for a in traites for m in [a] + a["mirrors"]],
+    }
+    if manif and manif["persister"]:
+        apres["manifeste"] = {
+            "id": manif["id"], "modele": MODEL, "texte": manif["texte"] if manif["id"] is None else None,
+            "etat": manif["etat"],
+            "ajout": {"le": started.isoformat(timespec="seconds"), "texte": manif["ajout"]} if manif["ajout"] else None,
+        }
+    try:
+        rpc(http, "news_apres_run", {"payload": apres})
+    except RuntimeError as e:   # sans conséquence sur le relevé : le prochain passage recalculera
+        log(f"Empreintes et manifeste non enregistrés : {e}")
+
     titles = {t["id"]: t["title"] for t in threads}
     n_new = sum(1 for g in groups if not g["thread_id"])
     log(f"Run {run_id} : {len(groups)} groupes ({n_new} nouvelles histoires, {len(groups) - n_new} complétées), "
-        f"{usage['input_tokens']} tokens en entrée, {usage['output_tokens']} en sortie ({usage['model']})")
+        f"{usage['input_tokens']} tokens en entrée au plein tarif, {usage['cache_read_tokens']} lus dans le cache, "
+        f"{usage['cache_write_tokens']} écrits dans le cache, {usage['output_tokens']} en sortie ({usage['model']})")
     for g in groups:
         n = sum(1 for m in g["members"] if not m["mirror"])
+        n_m = len(g["members"]) - n
+        reps = f" (+{n_m} reprise(s))" if n_m else ""
         if g["thread_id"]:
-            changed = f" (nouveau titre : {g['title']})" if g["title"] and g["title"] != titles[g["thread_id"]] else ""
+            titre = titles.get(g["thread_id"], "(histoire du manifeste)")
+            changed = f" (nouveau titre : {g['title']})" if g["title"] and g["title"] != titre else ""
             evo = f" — évolution : {g['update']}" if g["update"] else ""
             how = " [auto]" if g.get("auto") else ""
-            log(f"  + #{g['thread_id']}{how} ← {n} article(s) : {titles[g['thread_id']]}{changed}{evo}")
+            log(f"  + #{g['thread_id']}{how} ← {n} article(s){reps} : {titre}{changed}{evo}")
         else:
             tags = f" [{', '.join(g['tags'])}]" if g["tags"] else ""
-            log(f"  * nouvelle ← {n} article(s) : {g['title']}{tags}")
+            log(f"  * nouvelle ← {n} article(s){reps} : {g['title']}{tags}")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
