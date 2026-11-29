@@ -1,0 +1,60 @@
+name: Migration de la base (zimb-news vers zimb)
+
+# Ponctuel, lancé à la main : copie les schémas public et tv_private de l'ancien projet Supabase zimb-news
+# (Paris) vers le projet commun zimb (Sydney), en une seule transaction, puis compare les nombres de lignes.
+# Secrets du dépôt : ANCIEN_DB_URL et NOUVEAU_DB_URL (« Session pooler » de chaque projet, avec le mot de passe).
+# À supprimer, avec ANCIEN_DB_URL, une fois la migration vérifiée.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  copie:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANCIEN_DB_URL: ${{ secrets.ANCIEN_DB_URL }}
+      NOUVEAU_DB_URL: ${{ secrets.NOUVEAU_DB_URL }}
+      PGCONNECT_TIMEOUT: "20"
+    steps:
+      - name: Vérifier les secrets
+        run: |
+          for v in ANCIEN_DB_URL NOUVEAU_DB_URL; do
+            if [ -z "${!v}" ]; then echo "::error::Secret $v absent"; exit 1; fi
+          done
+
+      - name: Client PostgreSQL 17 (même version que les bases)
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client-17
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+
+      - name: Vérifier les deux bases
+        run: |
+          psql "$ANCIEN_DB_URL" -Atc "select 'ancienne : ' || count(*) || ' articles' from public.articles"
+          psql "$NOUVEAU_DB_URL" -Atc "select 'nouvelle : ' || count(*) || ' tables dans public (attendu : aucune)' from information_schema.tables where table_schema = 'public'"
+          n=$(psql "$NOUVEAU_DB_URL" -Atc "select count(*) from information_schema.tables where table_schema in ('public', 'tv_private')")
+          if [ "$n" != "0" ]; then echo "::error::La nouvelle base a déjà des tables dans public ou tv_private : copie annulée"; exit 1; fi
+
+      - name: Copier (une seule transaction)
+        run: |
+          pg_dump "$ANCIEN_DB_URL" --schema=public --schema=tv_private --no-owner -f copie.sql
+          # le schéma public existe déjà dans la nouvelle base
+          sed -i -E '/^CREATE SCHEMA public;$/d; /^COMMENT ON SCHEMA public IS/d' copie.sql
+          echo "$(wc -l < copie.sql) lignes, $(du -h copie.sql | cut -f1)"
+          psql "$NOUVEAU_DB_URL" -q -v ON_ERROR_STOP=1 --single-transaction -f copie.sql
+
+      - name: Comparer les nombres de lignes
+        run: |
+          q="select table_schema || '.' || table_name from information_schema.tables where table_schema in ('public', 'tv_private') and table_type = 'BASE TABLE' order by 1"
+          ecart=0
+          for t in $(psql "$ANCIEN_DB_URL" -Atc "$q"); do
+            a=$(psql "$ANCIEN_DB_URL" -Atc "select count(*) from $t"); n=$(psql "$NOUVEAU_DB_URL" -Atc "select count(*) from $t")
+            echo "$t : $a → $n"; [ "$a" = "$n" ] || ecart=1
+          done
+          [ $ecart = 0 ] && echo "Toutes les tables sont identiques." || echo "::warning::Écart de lignes (des écritures ont pu avoir lieu pendant la copie)"

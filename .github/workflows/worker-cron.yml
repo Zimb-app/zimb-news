@@ -16,6 +16,8 @@ permissions:
 
 jobs:
   run:
+    # interrupteur : variable WORKER_ACTIF du dépôt (évite deux relevés en parallèle pendant une migration)
+    if: vars.WORKER_ACTIF == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

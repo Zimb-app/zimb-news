@@ -25,7 +25,7 @@ from anthropic.types.message_create_params import MessageCreateParamsNonStreamin
 from anthropic.types.messages.batch_create_params import Request
 
 ROOT = Path(__file__).resolve().parent.parent
-API = os.environ.get("NEWS_API_URL") or "https://rtygalgkixjttiezdcym.supabase.co/functions/v1/news-api"
+API = os.environ.get("NEWS_API_URL") or "https://tsjehdeifdpdzyzzdhup.supabase.co/functions/v1/news-api"
 MODEL = os.environ.get("EXAMPLES_MODEL") or "claude-opus-5-5"
 EFFORT = os.environ.get("EXAMPLES_EFFORT") or "medium"
 DAYS = 3
