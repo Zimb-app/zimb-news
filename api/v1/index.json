@@ -8,7 +8,8 @@
  "note": "Données vivantes servies par Supabase (lecture seule, clé publique). Le catalogue est calculé à chaque appel : il n'y a pas de fichier statique.",
  "fichiers": {
   "catalogue": "https://tsjehdeifdpdzyzzdhup.supabase.co/rest/v1/rpc/api_v1_catalogue?lim=50&apikey=sb_publishable_lR_bdtuSZOh6CF4LcfeHZA_XoVrwa0L",
-  "changements": "https://tsjehdeifdpdzyzzdhup.supabase.co/rest/v1/rpc/api_v1_changements?lim=100&apikey=sb_publishable_lR_bdtuSZOh6CF4LcfeHZA_XoVrwa0L"
+  "changements": "https://tsjehdeifdpdzyzzdhup.supabase.co/rest/v1/rpc/api_v1_changements?lim=100&apikey=sb_publishable_lR_bdtuSZOh6CF4LcfeHZA_XoVrwa0L",
+  "a_la_une": "https://tsjehdeifdpdzyzzdhup.supabase.co/rest/v1/rpc/api_v1_a_la_une?heures=3&lim=10&apikey=sb_publishable_lR_bdtuSZOh6CF4LcfeHZA_XoVrwa0L"
  },
  "parametres_catalogue": {
   "lim": "1 à 50 (50 par défaut)",
