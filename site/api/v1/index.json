@@ -7,8 +7,8 @@
  "frequence": "toutes les 10 à 20 minutes",
  "note": "Données vivantes servies par Supabase (lecture seule, clé publique). Le catalogue est calculé à chaque appel : il n'y a pas de fichier statique.",
  "fichiers": {
-  "catalogue": "https://rtygalgkixjttiezdcym.supabase.co/rest/v1/rpc/api_v1_catalogue?lim=50&apikey=sb_publishable_BvcBt8lwp1wM5sD5_zn2rQ_R7ngt8-p",
-  "changements": "https://rtygalgkixjttiezdcym.supabase.co/rest/v1/rpc/api_v1_changements?lim=100&apikey=sb_publishable_BvcBt8lwp1wM5sD5_zn2rQ_R7ngt8-p"
+  "catalogue": "https://tsjehdeifdpdzyzzdhup.supabase.co/rest/v1/rpc/api_v1_catalogue?lim=50&apikey=sb_publishable_lR_bdtuSZOh6CF4LcfeHZA_XoVrwa0L",
+  "changements": "https://tsjehdeifdpdzyzzdhup.supabase.co/rest/v1/rpc/api_v1_changements?lim=100&apikey=sb_publishable_lR_bdtuSZOh6CF4LcfeHZA_XoVrwa0L"
  },
  "parametres_catalogue": {
   "lim": "1 à 50 (50 par défaut)",
@@ -16,8 +16,8 @@
   "tag": "sujet (ex. « guerre en ukraine »)"
  },
  "autres": {
-  "a_la_une": "https://rtygalgkixjttiezdcym.supabase.co/rest/v1/rpc/top_stories?hours=3&lim=10&apikey=sb_publishable_BvcBt8lwp1wM5sD5_zn2rQ_R7ngt8-p",
-  "sujets_de_la_semaine": "https://rtygalgkixjttiezdcym.supabase.co/rest/v1/rpc/week_topics?days=7&lim=14&apikey=sb_publishable_BvcBt8lwp1wM5sD5_zn2rQ_R7ngt8-p"
+  "a_la_une": "https://tsjehdeifdpdzyzzdhup.supabase.co/rest/v1/rpc/top_stories?hours=3&lim=10&apikey=sb_publishable_lR_bdtuSZOh6CF4LcfeHZA_XoVrwa0L",
+  "sujets_de_la_semaine": "https://tsjehdeifdpdzyzzdhup.supabase.co/rest/v1/rpc/week_topics?days=7&lim=14&apikey=sb_publishable_lR_bdtuSZOh6CF4LcfeHZA_XoVrwa0L"
  },
  "types": [
   "histoire"

@@ -32,7 +32,7 @@ GitHub Actions (toutes les 15 min)                Supabase (Postgres)           
 Fonction Edge Supabase, protégée par clé (`x-api-key`), page web : `site/sujets.html`.
 
 ```
-Base : https://rtygalgkixjttiezdcym.supabase.co/functions/v1/news-api
+Base : https://tsjehdeifdpdzyzzdhup.supabase.co/functions/v1/news-api
 
 GET  /topics                                 liste des sujets
 POST /topics            {name, description?} crée un sujet (Claude génère les requêtes par source)
@@ -56,7 +56,7 @@ curl -H "x-api-key: $ZN_KEY" ".../news-api/topics/informatique-quantique/digest?
 
 | Nom | Type | Rôle |
 |---|---|---|
-| `SUPABASE_URL` | variable | `https://rtygalgkixjttiezdcym.supabase.co` |
+| `SUPABASE_URL` | variable | `https://tsjehdeifdpdzyzzdhup.supabase.co` |
 | `SUPABASE_SECRET_KEY` | secret | Clé secrète Supabase (`sb_secret_…`), utilisée uniquement pour écrire |
 | `ANTHROPIC_API_KEY` | secret | Clé API Claude |
 | `HF_TOKEN` | secret, facultatif | Token Hugging Face (lecture), évite les limites de débit |

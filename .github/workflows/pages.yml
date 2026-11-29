@@ -1,4 +1,5 @@
 name: site
+# Organisation Zimb-app, base Supabase « zimb » (Sydney) depuis le 29/11/2026.
 
 # Publie le dossier site/ sur la branche gh-pages, que GitHub Pages sert sur news.zimb.app.
 # (Le déploiement par artefact actions/deploy-pages échouait de façon répétée côté GitHub.)

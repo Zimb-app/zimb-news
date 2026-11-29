@@ -1,4 +1,5 @@
 name: worker-cron
+# Organisation Zimb-app, base Supabase « zimb » (Sydney) depuis le 29/11/2026.
 
 on:
   schedule:
