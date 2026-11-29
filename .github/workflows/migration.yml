@@ -66,8 +66,9 @@ jobs:
         if: inputs.copier
         run: |
           pg_dump "$ANCIEN_DB_URL" --schema=public --schema=tv_private --no-owner -f copie.sql
-          # le schéma public existe déjà dans la nouvelle base
-          sed -i -E '/^CREATE SCHEMA public;$/d; /^COMMENT ON SCHEMA public IS/d' copie.sql
+          # le schéma public existe déjà dans la nouvelle base, avec les droits par défaut de Supabase
+          # (ALTER DEFAULT PRIVILEGES est réservé à l'administrateur interne de Supabase)
+          sed -i -E '/^CREATE SCHEMA public;$/d; /^COMMENT ON SCHEMA public IS/d; /^ALTER DEFAULT PRIVILEGES /d' copie.sql
           echo "$(wc -l < copie.sql) lignes, $(du -h copie.sql | cut -f1)"
           psql "$NOUVEAU_DB_URL" -q -v ON_ERROR_STOP=1 --single-transaction -f copie.sql
 
