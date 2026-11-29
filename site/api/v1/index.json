@@ -1,0 +1,24 @@
+{
+ "version": 1,
+ "projet": "news",
+ "nom": "Zimb News",
+ "description": "Les histoires dont la presse francophone parle le plus, suivies et résumées par IA, mises à jour toutes les 15 minutes environ.",
+ "site": "https://news.zimb.app",
+ "frequence": "toutes les 10 à 20 minutes",
+ "note": "Données vivantes servies par Supabase (lecture seule, clé publique). Le catalogue est calculé à chaque appel : il n'y a pas de fichier statique.",
+ "fichiers": {
+  "catalogue": "https://rtygalgkixjttiezdcym.supabase.co/rest/v1/rpc/api_v1_catalogue?lim=50&apikey=sb_publishable_BvcBt8lwp1wM5sD5_zn2rQ_R7ngt8-p"
+ },
+ "parametres_catalogue": {
+  "lim": "1 à 200 (50 par défaut)",
+  "cat": "rubrique (politique, international, économie…)",
+  "tag": "sujet (ex. « guerre en ukraine »)"
+ },
+ "autres": {
+  "a_la_une": "https://rtygalgkixjttiezdcym.supabase.co/rest/v1/rpc/top_stories?hours=3&lim=10&apikey=sb_publishable_BvcBt8lwp1wM5sD5_zn2rQ_R7ngt8-p",
+  "sujets_de_la_semaine": "https://rtygalgkixjttiezdcym.supabase.co/rest/v1/rpc/week_topics?days=7&lim=14&apikey=sb_publishable_BvcBt8lwp1wM5sD5_zn2rQ_R7ngt8-p"
+ },
+ "types": [
+  "histoire"
+ ]
+}
