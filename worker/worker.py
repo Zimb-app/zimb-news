@@ -47,7 +47,9 @@ HF_FILE = f"https://huggingface.co/datasets/{REPO}/resolve/main/"
 
 MODEL = os.environ.get("CLAUDE_MODEL") or "claude-opus-5-5"
 EFFORT = os.environ.get("CLAUDE_EFFORT") or "medium"
-WINDOW = dt.timedelta(minutes=int(os.environ.get("WINDOW_MINUTES") or 15))
+WINDOW = dt.timedelta(minutes=int(os.environ.get("WINDOW_MINUTES") or 15))   # premier passage seulement
+LOT = dt.timedelta(minutes=30)   # au plus 30 min de fichiers GDELT par passage (2 publications de 15 min)
+RATTRAPAGE = dt.timedelta(hours=float(os.environ.get("RATTRAPAGE_HEURES") or 6))   # au-delà, trop ancien
 ACTIVE_HOURS = int(os.environ.get("ACTIVE_HOURS") or 6)
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 MAX_ARTICLES = 400
@@ -121,6 +123,22 @@ def list_recent_files(http: httpx.Client, now: dt.datetime) -> list[tuple[str, d
             if m:
                 files.append((entry["path"], parse_stamp(m.group(1)), parse_stamp(m.group(2))))
     return sorted(files, key=lambda f: f[2])
+
+
+def choisir_fichiers(files: list[tuple[str, dt.datetime, dt.datetime]], previous: dt.datetime | None):
+    """Fichiers à lire : reprise là où le dernier passage réussi s'est arrêté (rien n'est sauté après un retard
+    du cron, une panne ou une erreur), par lots d'au plus LOT — un retard se rattrape en quelques passages.
+    Retourne (début de fenêtre, fichiers choisis, nombre de fichiers laissés aux passages suivants)."""
+    dernier = files[-1][2]
+    debut = previous or dernier - WINDOW
+    plancher = dernier - RATTRAPAGE
+    if debut < plancher:
+        log(f"Retard de {(dernier - debut).total_seconds() / 3600:.1f} h : fichiers antérieurs à "
+            f"{plancher:%d/%m %H:%M} UTC ignorés (trop anciens pour l'actualité du moment).")
+        debut = plancher
+    pending = [f for f in files if f[2] > debut]
+    selected = [f for f in pending if f[2] < pending[0][2] + LOT]
+    return debut, selected, len(pending) - len(selected)
 
 
 def download(http: httpx.Client, path: str, dest: Path) -> Path:
@@ -206,7 +224,7 @@ def group_mirrors(rows: list[dict]) -> list[dict]:
         art["mirrors"] = []
         index[art["_slug"]] = index[art["_fp"]] = len(articles)
         articles.append(art)
-    return articles[:MAX_ARTICLES]
+    return articles   # la limite MAX_ARTICLES s'applique à l'appel principal, après filtres et tri
 
 
 _embedder = None
@@ -707,8 +725,13 @@ def preparer_manifeste(http: httpx.Client, threads: list[dict], now: dt.datetime
         log(f"Sujets de la semaine indisponibles : {e}")
         known_tags = []
     texte, etat = construire_manifeste(threads, known_tags, now)
-    return {"id": None, "texte": texte, "journal": [], "ajout": "", "etat": etat, "cache": persister,
-            "persister": persister, "info": f"nouveau manifeste ({raison}), {len(threads)} histoires"}
+    # Écrire dans le cache coûte 2 fois le prix normal : ce n'est rentable que si un autre appel suit dans
+    # l'heure. Après une interruption (premier manifeste, cache expiré), on envoie sans cache ; le passage
+    # suivant, s'il vient vite, écrira le cache et les autres le reliront.
+    regulier = m is not None and now - parse_ts(m["utilise_le"]) <= dt.timedelta(minutes=CACHE_MINUTES)
+    return {"id": None, "texte": texte, "journal": [], "ajout": "", "etat": etat, "cache": persister and regulier,
+            "persister": persister,
+            "info": f"nouveau manifeste ({raison}), {len(threads)} histoires" + ("" if regulier else ", sans cache")}
 
 
 # --------------------------------------------------------------------------- Main
@@ -726,16 +749,19 @@ def main() -> int:
     if not files:
         log("Aucun fichier GDELT trouvé.")
         return 0
-    window_end = files[-1][2]
-    window_start = window_end - WINDOW
-    selected = [f for f in files if f[2] > window_start]
-
-    previous = last_window_end(http)
-    if previous and window_end <= previous and not DRY_RUN:
+    dernier = files[-1][2]
+    previous = None if DRY_RUN else last_window_end(http)
+    if os.environ.get("REPRENDRE_DEPUIS"):   # lancement manuel : relire des fichiers sautés (dans la limite de RATTRAPAGE)
+        previous = parse_ts(os.environ["REPRENDRE_DEPUIS"])
+        log(f"Reprise demandée depuis {previous:%d/%m %H:%M} UTC (les adresses déjà vues restent ignorées).")
+    if previous and dernier <= previous:
         log(f"Rien de nouveau depuis {previous:%H:%M} UTC.")
         return 0
 
-    log(f"Fenêtre {window_start:%Y-%m-%d %H:%M} → {window_end:%H:%M} UTC, {len(selected)} fichier(s)")
+    window_start, selected, reste = choisir_fichiers(files, previous)
+    window_end = selected[-1][2]
+    log(f"Fenêtre {window_start:%Y-%m-%d %H:%M} → {window_end:%H:%M} UTC, {len(selected)} fichier(s)"
+        + (f", {reste} autre(s) en attente pour les passages suivants (rattrapage)" if reste else ""))
     with tempfile.TemporaryDirectory() as tmp:
         rows = load_rows([download(http, f[0], Path(tmp)) for f in selected])
     known = known_urls(http, [r["url"] for r in rows])
@@ -781,6 +807,12 @@ def main() -> int:
             f"{tri_usage['tri_input_tokens']} tokens en entrée, {tri_usage['tri_output_tokens']} en sortie"
             + (f" — {exemples}" if exemples else ""))
     routing["to_claude"] = [k for k in routing["to_claude"] if k not in tri_ecartes]
+    if len(routing["to_claude"]) > MAX_ARTICLES:   # ne devrait pas arriver avec des lots de 30 min
+        prioritaires = [k for k in routing["to_claude"] if k in routing["probes"] or k in routing["deja_vus"]]
+        autres = [k for k in routing["to_claude"] if k not in prioritaires]
+        garde = sorted(prioritaires + autres[:max(0, MAX_ARTICLES - len(prioritaires))])
+        log(f"  ! {len(routing['to_claude']) - len(garde)} article(s) au-delà de {MAX_ARTICLES} non analysé(s)")
+        routing["to_claude"] = garde
 
     prompt_articles = [articles[k] for k in routing["to_claude"]]
     probe_of = {i: routing["probes"][k] for i, k in enumerate(routing["to_claude"]) if k in routing["probes"]}

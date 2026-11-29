@@ -7,6 +7,11 @@ on:
     # Un passage sans nouveau fichier GDELT s'arrête en quelques secondes, sans appeler Claude.
     - cron: "*/5 * * * *"
   workflow_dispatch:
+    inputs:
+      reprendre_depuis:
+        description: "Relire les fichiers GDELT à partir de cette heure UTC (ex. 2026-11-29T06:47:00Z), 6 h au plus ; les passages suivants continuent d'eux-mêmes"
+        required: false
+        default: ""
 
 concurrency:
   group: worker
@@ -38,7 +43,7 @@ jobs:
           path: .cache/fastembed
           key: fastembed-paraphrase-multilingual-MiniLM-L12-v2
 
-      - name: Regrouper et résumer le dernier quart d'heure
+      - name: Regrouper et résumer les nouveaux fichiers GDELT
         run: python worker/worker.py
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
@@ -52,5 +57,7 @@ jobs:
           MANIFESTE_HEURES: ${{ vars.MANIFESTE_HEURES }}
           TRI_MODEL: ${{ vars.TRI_MODEL }}
           SOURCES_MIN: ${{ vars.SOURCES_MIN }}
+          RATTRAPAGE_HEURES: ${{ vars.RATTRAPAGE_HEURES }}
+          REPRENDRE_DEPUIS: ${{ inputs.reprendre_depuis }}
           AUTO_ATTACH: ${{ vars.AUTO_ATTACH }}
           EMBED_CACHE: .cache/fastembed

@@ -17,6 +17,7 @@ GitHub Actions (toutes les 15 min)                Supabase (Postgres)           
 
 - Source : [openalphalab/gdelt-news](https://huggingface.co/datasets/openalphalab/gdelt-news), texte reconstitué depuis GDELT Web News NGrams 3.0.
 - **Histoires persistantes** : chaque passage envoie à Claude les nouveaux articles et les histoires actives des 6 dernières heures. Il rattache les articles aux histoires existantes (et met leur résumé à jour si un fait nouveau apparaît) ou crée de nouvelles histoires.
+- **Rien n'est sauté** : chaque passage reprend là où le dernier passage réussi s'est arrêté (`runs.window_end`), par lots de 30 min au plus ; après un retard du cron, une panne ou une erreur, les passages suivants (toutes les 5 min) rattrapent le retard. Au-delà de `RATTRAPAGE_HEURES` (6 h), les fichiers sont jugés trop anciens. Pour relire des fichiers déjà sautés : lancement manuel de `worker-cron` avec `reprendre_depuis` (heure UTC).
 - **Pas de double traitement** : les adresses déjà vues (`seen_urls`) ne sont jamais renvoyées à Claude.
 - **Empreintes** (`news_empreintes`) : l'empreinte du début du texte de chaque article traité est gardée 7 jours avec son résultat (histoire, ou écarté). Le même texte publié plus tard sous une autre adresse (reprise d'agence, autre titre du même groupe) suit l'histoire de sa première version sans repasser par Claude, comme reprise syndiquée (affichée, hors score) ; sous un autre slug, l'article doit en plus ressembler à l'histoire (embeddings ≥ 0,45). Un texte déjà écarté n'est plus jamais renvoyé à Claude, sauf s'il devient très repris : chaque parution est comptée (`n`), et il est réanalysé à 3 parutions puis chaque fois que leur nombre a doublé depuis la dernière analyse (`n_analyse`), avec la mention « même texte déjà paru N fois ». Une empreinte rattachée à deux histoires différentes, ou rattachée puis écartée (bandeau ou chapô commun à plusieurs articles), est marquée ambiguë et n'est plus utilisée.
 - **Filtre par source** (`news_sources`) : pour chaque domaine, nombre d'articles dont le sort a été décidé et nombre de ceux gardés dans une histoire (amorcé sur l'historique de `seen_urls`). Un domaine avec au moins `SOURCES_MIN` (30) articles décidés et aucun gardé n'est plus analysé : ses articles sont marqués vus, sauf un sur dix qui suit le circuit normal, pour qu'une source qui change puisse revenir.
@@ -66,7 +67,8 @@ curl -H "x-api-key: $ZN_KEY" ".../news-api/topics/informatique-quantique/digest?
 | `HF_TOKEN` | secret, facultatif | Token Hugging Face (lecture), évite les limites de débit |
 | `CLAUDE_MODEL` | variable, facultatif | Défaut `claude-opus-5-5` |
 | `CLAUDE_EFFORT` | variable, facultatif | Défaut `medium` (`low` pour réduire le coût) |
-| `WINDOW_MINUTES` | variable, facultatif | Défaut `15` |
+| `WINDOW_MINUTES` | variable, facultatif | Défaut `15` : fenêtre du tout premier passage (ensuite, reprise depuis le dernier passage réussi) |
+| `RATTRAPAGE_HEURES` | variable, facultatif | Défaut `6` : retard maximal rattrapé |
 | `ACTIVE_HOURS` | variable, facultatif | Défaut `6` : ancienneté maximale des histoires proposées au rattachement |
 | `MANIFESTE_HEURES` | variable, facultatif | Défaut `6` : durée de vie d'un manifeste avant reconstruction |
 | `TRI_MODEL` | variable, facultatif | Défaut `claude-haiku-5-5` : modèle du premier tri (`aucun` pour le désactiver) |
