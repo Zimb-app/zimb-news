@@ -44,9 +44,13 @@ jobs:
         run: |
           ok=1
           for v in ANCIEN_DB_URL NOUVEAU_DB_URL; do
-            u="${!v}"; hote=$(echo "$u" | sed -E 's#^[a-z]+://([^:]+):[^@]*@([^/]+)/.*#utilisateur , serveur #')
-            if r=$(psql "$u" -Atc "select current_user || ' sur ' || current_database()" 2>&1); then echo "$v : OK ($r ; $hote)"
-            else echo "$v : ÉCHEC ($hote) : $(echo "$r" | tail -1)"; ok=0; fi
+            u="${!v}"
+            reste="${u#*://}"; utilisateur="${reste%%:*}"; serveur="${reste#*@}"; serveur="${serveur%%/*}"
+            if r=$(psql "$u" -Atc "select current_user || ' sur ' || current_database()" 2>&1); then
+              echo "$v : OK ($r ; utilisateur $utilisateur, serveur $serveur)"
+            else
+              echo "$v : ÉCHEC (utilisateur $utilisateur, serveur $serveur) : $(echo "$r" | tail -1)"; ok=0
+            fi
           done
           [ $ok = 1 ] || exit 1
 
