@@ -1,4 +1,5 @@
 name: Migration de la base (zimb-news vers zimb)
+# (lancement : onglet Actions, « Migration de la base », Run workflow)
 
 # Ponctuel, lancé à la main : copie les schémas public et tv_private de l'ancien projet Supabase zimb-news
 # (Paris) vers le projet commun zimb (Sydney), en une seule transaction, puis compare les nombres de lignes.
