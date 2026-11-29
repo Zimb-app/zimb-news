@@ -68,6 +68,9 @@ EMBED_CACHE = os.environ.get("EMBED_CACHE") or None
 AUTO_ATTACH = float(os.environ.get("AUTO_ATTACH") or 0.65)   # rattachement sans Claude au-dessus de ce score…
 AUTO_MARGIN = 0.10                                           # …et avec cette avance sur la 2e histoire
 EMPREINTE_SIM = 0.45     # texte déjà vu sous un autre slug : rattaché à la même histoire si l'article lui ressemble assez
+# Texte déjà écarté par Claude : plus jamais réanalysé, sauf s'il devient très repris — au moins REPRISES_SEUIL
+# parutions en tout, et deux fois plus qu'à sa dernière analyse (on le revoit à 3, 6, 12… parutions, pas à chaque copie)
+REPRISES_SEUIL = 3
 
 CATEGORIES = ["politique", "international", "économie", "société", "faits divers",
               "sport", "culture", "sciences et tech", "santé", "environnement", "autre"]
@@ -222,7 +225,8 @@ def empreinte_connue(art: dict, connues: dict) -> tuple[dict | None, bool]:
 def route_articles(articles: list[dict], threads: list[dict], connues: dict | None = None) -> dict:
     """Répartit les articles :
     - reprises : texte déjà traité lors d'un passage précédent → même histoire, sans Claude ;
-    - ecartes  : texte déjà écarté par Claude (même empreinte et même slug) → ignoré ;
+    - ecartes  : texte déjà écarté par Claude → ignoré, sauf s'il est devenu très repris
+                 (il est alors renvoyé à Claude, avec son nombre de parutions : deja_vus) ;
     - auto     : rattachement automatique par embeddings ;
     - to_claude (dont les sondes) : décision par Claude."""
     connues = connues or {}
@@ -235,15 +239,20 @@ def route_articles(articles: list[dict], threads: list[dict], connues: dict | No
 
     reprises: dict[int, list[int]] = {}
     ecartes: list[int] = []
+    deja_vus: dict[int, int] = {}
     auto: dict[int, list[int]] = {}
     rest = []
     for k, art in enumerate(articles):
         hit, meme_slug = empreinte_connue(art, connues)
         if hit:
             tid = hit["thread_id"]
-            if tid is None and meme_slug:
-                ecartes.append(k)
-                continue
+            if tid is None:
+                n_avant = hit.get("n") or 1
+                total = n_avant + 1 + len(art["mirrors"])
+                if total < max(REPRISES_SEUIL, 2 * (hit.get("n_analyse") or 1)):
+                    ecartes.append(k)
+                    continue
+                deja_vus[k] = n_avant
             # histoire encore suivie, et même slug ou article assez proche d'elle (évite les textes d'habillage communs)
             if tid in col and (meme_slug or (S is not None and S[k, col[tid]] >= EMPREINTE_SIM)):
                 reprises.setdefault(tid, []).append(k)
@@ -263,6 +272,7 @@ def route_articles(articles: list[dict], threads: list[dict], connues: dict | No
     return {
         "reprises": reprises,
         "ecartes": ecartes,
+        "deja_vus": deja_vus,
         "auto": {threads[j]["id"]: ks for j, ks in auto.items()},
         "probes": {k: threads[j]["id"] for k, j in probes.items()},
         "to_claude": sorted(rest + list(probes)),
@@ -386,12 +396,16 @@ def journal_depuis(etat: dict, threads: list[dict], quand: dt.datetime) -> tuple
     return f"JOURNAL DU {quand:%d/%m/%Y %H:%M} UTC :\n" + "\n".join(lignes), etat
 
 
-def articles_texte(articles: list[dict], probe_of: dict[int, int] | None = None) -> str:
-    """probe_of : index dans `articles` → histoire à laquelle l'article est déjà rattaché."""
-    probe_of = probe_of or {}
+def articles_texte(articles: list[dict], probe_of: dict[int, int] | None = None,
+                   deja_vus: dict[int, int] | None = None) -> str:
+    """probe_of : index dans `articles` → histoire à laquelle l'article est déjà rattaché.
+    deja_vus : index → nombre de parutions antérieures d'un texte écarté jusqu'ici, devenu très repris."""
+    probe_of, deja_vus = probe_of or {}, deja_vus or {}
     lines = []
     for i, a in enumerate(articles):
         extra = f" (+{len(a['mirrors'])} reprises)" if a["mirrors"] else ""
+        if i in deja_vus:
+            extra += f" (même texte déjà paru {deja_vus[i]} fois, écarté jusqu'ici)"
         if i in probe_of:
             extra += f" (déjà rattaché à #{probe_of[i]} : indique seulement s'il apporte un fait nouveau)"
         lines.append(f"[{i}] {a['domain']}{extra} | {a['title_guess']} | {a['snippet']}")
@@ -671,17 +685,19 @@ def main() -> int:
     routing = route_articles(articles, threads, connues)
     prompt_articles = [articles[k] for k in routing["to_claude"]]
     probe_of = {i: routing["probes"][k] for i, k in enumerate(routing["to_claude"]) if k in routing["probes"]}
+    deja_vus = {i: routing["deja_vus"][k] for i, k in enumerate(routing["to_claude"]) if k in routing["deja_vus"]}
     n_auto = sum(len(ks) for ks in routing["auto"].values())
     n_rep = sum(len(ks) for ks in routing["reprises"].values())
     log(f"Empreintes : {n_rep} texte(s) déjà traité(s) rattaché(s) à {len(routing['reprises'])} histoire(s), "
-        f"{len(routing['ecartes'])} déjà écarté(s) ; embeddings : {n_auto} article(s) rattaché(s) automatiquement "
+        f"{len(routing['ecartes'])} déjà écarté(s) ignoré(s), {len(deja_vus)} écarté(s) mais très repris renvoyé(s) ; "
+        f"embeddings : {n_auto} article(s) rattaché(s) automatiquement "
         f"à {len(routing['auto'])} histoire(s) ; {len(prompt_articles)} envoyé(s) à Claude (dont {len(probe_of)} sonde(s))")
 
     manif, content = None, []
     if prompt_articles:
         manif = preparer_manifeste(http, threads, started)
         journal = manif["journal"] + ([manif["ajout"]] if manif["ajout"] else [])
-        texte_articles = articles_texte(prompt_articles, probe_of)
+        texte_articles = articles_texte(prompt_articles, probe_of, deja_vus)
         content = prompt_blocks(manif["texte"], journal, texte_articles, manif["cache"])
         log(f"Prompt : {manif['info']} — manifeste {len(manif['texte']):,} car., "
             f"journal {sum(map(len, journal)):,} car. (dont {len(manif['ajout']):,} nouveaux), "
@@ -720,13 +736,18 @@ def main() -> int:
 
     # Après l'enregistrement : empreintes des textes traités (l'histoire est retrouvée en base par l'adresse),
     # consommation du cache, et manifeste tel qu'envoyé (pour renvoyer les mêmes octets au passage suivant)
-    traites = [a for i, a in enumerate(prompt_articles) if i not in ignored]
-    traites += [articles[k] for ks in routing["auto"].values() for k in ks]
+    # a = analysé à ce passage (Claude ou embeddings) ; les reprises et les textes déjà écartés sont aussi notés,
+    # pour compter leurs parutions (un texte écarté très repris est réanalysé)
+    analyses = [a for i, a in enumerate(prompt_articles) if i not in ignored]
+    analyses += [articles[k] for ks in routing["auto"].values() for k in ks]
+    revus = [articles[k] for k in routing["ecartes"]] + [articles[k] for ks in routing["reprises"].values() for k in ks]
     apres = {
         "run_id": run_id,
         "cache_read_tokens": usage.get("cache_read_tokens", 0),
         "cache_write_tokens": usage.get("cache_write_tokens", 0),
-        "empreintes": [{"u": m["url"], "e": m["_fp"], "s": m["_slug"]} for a in traites for m in [a] + a["mirrors"]],
+        "empreintes": [{"u": m["url"], "e": m["_fp"], "s": m["_slug"], "a": flag}
+                       for groupe, flag in ((analyses, True), (revus, False))
+                       for a in groupe for m in [a] + a["mirrors"]],
     }
     if manif and manif["persister"]:
         apres["manifeste"] = {
