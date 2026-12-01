@@ -93,6 +93,10 @@
   .evo-label { display: block; font-size: 12px; font-weight: 600; color: var(--accent); }
   html[data-skin="journal"] .evo { background: transparent; border-left: 2px solid var(--accent); border-radius: 0; font-style: italic; }
   .versions .vt { font-weight: 600; }
+  /* Renvois vers les sources d'un texte : [1] [2] en exposant, chacun relié à son article */
+  .refs { font-size: 0.7em; line-height: 0; margin-left: 2px; white-space: nowrap; font-style: normal; }
+  .ref { color: var(--accent); text-decoration: none; font-weight: 600; padding: 0 1px; border-radius: 3px; }
+  .ref:hover, .ref:focus-visible { text-decoration: underline; background: var(--accent-soft); }
   .empty, .error { text-align: center; color: var(--muted); padding: 40px 16px; border: 1px dashed var(--line); border-radius: 14px; }
   .skeleton { height: 128px; border-radius: 14px; background: linear-gradient(90deg, var(--surface), var(--chip), var(--surface)); background-size: 200% 100%; animation: sh 1.4s infinite; border: 1px solid var(--line); }
   @keyframes sh { to { background-position: -200% 0; } }
@@ -391,7 +395,7 @@
         <div class="meta"><button class="cat" type="button" data-cat="${esc(s.category)}" title="Voir la rubrique">${esc(s.category)}</button>${badge}
           <span>${counts} · ${plural(s.n_articles_total, "article")}</span></div>
         <h2>${esc(s.title)}</h2>
-        <p class="summary">${esc(s.summary)}</p>
+        <p class="summary">${esc(s.summary)}<span data-refs="${s.id}"></span></p>
         <div class="evo" data-evo="${s.id}"></div>
         <div class="since"><span>${since}</span>${(s.tags || []).map((t) =>
           `<button class="tag" type="button" data-tag="${esc(t)}" title="Toutes les histoires sur ce sujet">${esc(t)}</button>`).join("")}</div>
@@ -407,16 +411,41 @@
       </li>`;
   }
 
-  // Évolutions des histoires : une seule requête pour toutes les cartes affichées
+  // Renvois [1] [2]… vers les sources d'un texte (table texte_sources) ; rien pour les textes plus anciens
+  function refs(list) {
+    if (!list || !list.length) return "";
+    return `<sup class="refs">${list.map((r) => {
+      const a = r.articles || {};
+      const titre = [a.domain, a.title_guess].filter(Boolean).join(" — ") || r.article_url;
+      return `<a class="ref" href="${esc(safeUrl(r.article_url))}" target="_blank" rel="noopener nofollow"
+        title="${esc(titre)}" aria-label="Source ${r.rang} : ${esc(titre)}">[${r.rang}]</a>`;
+    }).join("")}</sup>`;
+  }
+
+  // Évolutions des histoires et sources de leurs textes : deux requêtes pour toutes les cartes affichées
   async function loadUpdates(root) {
     const slots = [...root.querySelectorAll("[data-evo]:not([data-done])")];
     const ids = [...new Set(slots.map((el) => el.dataset.evo))];
     if (!ids.length) return;
     slots.forEach((el) => (el.dataset.done = "1"));
-    let rows = [];
+    let rows = [], sources = [];
     try {
-      rows = await api(`thread_updates?thread_id=in.(${ids.join(",")})&select=thread_id,text,created_at&order=created_at.desc`);
+      [rows, sources] = await Promise.all([
+        api(`thread_updates?thread_id=in.(${ids.join(",")})&select=id,thread_id,text,created_at&order=created_at.desc`),
+        // les renvois sont un complément : en cas d'erreur, les textes s'affichent sans eux
+        api(`texte_sources?thread_id=in.(${ids.join(",")})&champ=in.(resume,evolution)`
+            + `&select=thread_id,update_id,champ,rang,article_url,articles(domain,title_guess)&order=rang`).catch(() => []),
+      ]);
     } catch { slots.forEach((el) => delete el.dataset.done); return; }
+    const resume = new Map(), evolution = new Map();
+    for (const r of sources) {
+      const [m, k] = r.champ === "resume" ? [resume, r.thread_id] : [evolution, r.update_id];
+      if (!m.has(k)) m.set(k, []);
+      m.get(k).push(r);
+    }
+    for (const id of ids) {
+      root.querySelectorAll(`[data-refs="${id}"]`).forEach((el) => (el.innerHTML = refs(resume.get(Number(id)))));
+    }
     const byThread = new Map();
     for (const u of rows) {
       if (!byThread.has(u.thread_id)) byThread.set(u.thread_id, []);
@@ -426,12 +455,12 @@
       const list = byThread.get(Number(el.dataset.evo)) || [];
       if (!list.length) continue;
       const last = list[0];
-      el.innerHTML = `<span class="evo-label">Dernière évolution · ${ago(new Date(last.created_at))}</span> ${esc(last.text)}`;
+      el.innerHTML = `<span class="evo-label">Dernière évolution · ${ago(new Date(last.created_at))}</span> ${esc(last.text)}${refs(evolution.get(last.id))}`;
       const card = el.closest(".story");
       const slot = card && card.querySelector(`[data-timeline="${el.dataset.evo}"]`);
       if (slot && list.length > 1) {
         slot.outerHTML = `<details><summary>Fil de l'histoire (${list.length} évolutions)</summary>
-          <ul class="versions">${list.map((u) => `<li><div class="when">${ago(new Date(u.created_at))}</div><div>${esc(u.text)}</div></li>`).join("")}</ul></details>`;
+          <ul class="versions">${list.map((u) => `<li><div class="when">${ago(new Date(u.created_at))}</div><div>${esc(u.text)}${refs(evolution.get(u.id))}</div></li>`).join("")}</ul></details>`;
       }
     }
   }
