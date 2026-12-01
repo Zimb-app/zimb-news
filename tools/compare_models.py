@@ -153,13 +153,22 @@ def mesurer_principal(modele: str, resultats: list[dict], prompts: list[dict], r
                       histoires: set[int], doublons: dict) -> dict:
     m = {"modele": modele, "n": len(prompts), "ok": 0, "ids": 0, "inconnues": 0, "nouvelles": 0, "rattach": 0,
          "acc_r": [0, 0], "acc_g": [0, 0], "doublons": 0, "latences": [], "extraits": [], "evolutions": [],
-         "erreurs": [], "exemples_doublons": []}
+         "erreurs": [], "exemples_doublons": [], "relus": 0, "refuses": 0, "refus": [], "relecture_ko": 0}
     for res, prompt, ref in zip(resultats, prompts, refs):
         m["latences"].append(res["latence"])
         if not res["ok"]:
             m["erreurs"].append(f"{prompt['fichier'].rsplit('/', 1)[-1]} : {res['erreur']}")
             continue
         m["ok"] += 1
+        v = res.get("verif")
+        if v and "erreur" in v:
+            m["relecture_ko"] += 1
+            m["erreurs"].append(f"relecture impossible : {v['erreur']}")
+        elif v:
+            m["relus"] += v["verif_elements"]
+            m["refuses"] += v["verif_rejets"]
+            m["refus"] += [f"{r['champ']} « {r['texte'][:160]} » — {r['probleme'][:200]} ({v['verif_modele']})"
+                           for r in v["refus"]]
         n = len(prompt["articles"])
         groups = res["data"]["groups"]
         m["ids"] += sum(1 for g in groups for i in g["article_ids"] if not 0 <= i < n)
@@ -208,22 +217,27 @@ def rapport_principal(mesures: list[dict], reference: str, prompts: list[dict]) 
         f"histoire déjà suivie (similarité ≥ {SEUIL_DOUBLON:.2f}, seuil du rattachement automatique).",
         "",
         "| Modèle | JSON valide | Ids d'articles invalides | Histoires inconnues | Nouvelles / rattachements "
-        "| Accord rattachements | Accord global | Doublons probables | Latence moy. (max) |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Accord rattachements | Accord global | Doublons probables | Refusés à la relecture | Latence moy. (max) |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for m in mesures:
         lat = m["latences"]
+        relecture = f"{m['refuses']} / {m['relus']}" if m["relus"] or m["relecture_ko"] else "—"
         lignes.append(
             f"| {nom_ligne(m['modele'], reference)} | {pct(m['ok'], m['n'])} | {m['ids']} | {m['inconnues']} "
             f"| {m['nouvelles']} / {m['rattach']} | {pct(*m['acc_r'])} | {pct(*m['acc_g'])} "
-            f"| {m['doublons']} / {m['nouvelles']} | {sum(lat) / max(len(lat), 1):.0f} s ({max(lat, default=0):.0f} s) |")
+            f"| {m['doublons']} / {m['nouvelles']} | {relecture} "
+            f"| {sum(lat) / max(len(lat), 1):.0f} s ({max(lat, default=0):.0f} s) |")
     lignes += ["", "Accord rattachements : part des articles que la référence rattache à une histoire suivie, "
                "rattachés à la même histoire. Accord global : même sort (écarté, nouvelle histoire ou même histoire "
-               "suivie) sur tous les articles. Calculés sur les prompts où les deux réponses sont valides."]
+               "suivie) sur tous les articles. Calculés sur les prompts où les deux réponses sont valides. "
+               "Refusés à la relecture : textes (nouvelle histoire, nouveau titre, évolution) qu'un autre modèle a "
+               "jugés infidèles aux extraits, et que le worker n'aurait donc pas publiés."]
     for m in mesures:
         lignes += ["", f"### `{m['modele']}`", ""]
         lignes += [f"- {e}" for e in m["extraits"]] or ["- (aucune nouvelle histoire)"]
         lignes += [f"- évolution {e}" for e in m["evolutions"]]
+        lignes += [f"- refusé à la relecture : {e}" for e in m["refus"][:6]]
         lignes += [f"- doublon probable : {e}" for e in m["exemples_doublons"][:3]]
         lignes += [f"- erreur : {e}" for e in m["erreurs"]]
     return "\n".join(lignes)
@@ -300,6 +314,8 @@ def main() -> int:
     p.add_argument("--seuil-doublon", type=float, default=w.AUTO_ATTACH)
     p.add_argument("--sortie", help="fichier Markdown du rapport (en plus de la sortie standard)")
     p.add_argument("--brut", help="fichier JSON des réponses brutes")
+    p.add_argument("--sans-relecture", action="store_true",
+                   help="ne pas faire relire les textes de chaque modèle (appel principal)")
     args = p.parse_args()
     SEUIL_DOUBLON = args.seuil_doublon
 
@@ -355,6 +371,26 @@ def main() -> int:
             if fournisseur_de(modele) == "openrouter":
                 time.sleep(args.pause)
 
+    # Relecture, comme dans le worker : les textes de chaque modèle relus par un autre modèle gratuit retenu
+    if args.etape == "principal" and not args.sans_relecture:
+        etats = w.etat_preferes(list(dict.fromkeys(w.PREFERES_PRINCIPAL + w.PREFERES_TRI)))
+        relecteurs = [m for m, raison in etats.items() if raison is None]
+        if not relecteurs or not os.environ.get("OPENROUTER_API_KEY"):
+            w.log("Relecture impossible : aucun modèle de PREFERES_* disponible ou pas de clé OpenRouter.")
+        for modele, rs in reponses.items():
+            for r, pr in zip(rs, prompts):
+                if not r["ok"] or not relecteurs or not os.environ.get("OPENROUTER_API_KEY"):
+                    continue
+                groupes = w.build_groups(r["data"]["groups"], pr["articles"], histoires)
+                try:
+                    _, stats = w.verifier_textes(
+                        groupes, pr["articles"], threads, modele, fournisseur="openrouter",
+                        modeles=[m for m in relecteurs if not w._meme_modele(m, modele)] or relecteurs)
+                    r["verif"] = stats
+                except Exception as e:   # noté dans le rapport
+                    r["verif"] = {"erreur": f"{type(e).__name__} : {str(e)[:200]}"}
+                time.sleep(args.pause)
+
     ref_res = reponses.get(reference)
     if args.etape == "principal":
         if reference == "historique":
@@ -391,7 +427,11 @@ def main() -> int:
     if args.brut:
         Path(args.brut).write_text(json.dumps(
             {"reference": reference, "etape": args.etape,
-             "prompts": [{"fichier": pr["fichier"], "fin": pr["fin"], "n_articles": len(pr["articles"])} for pr in prompts],
+             # titres dans l'ordre des numéros envoyés au modèle (pour relire ce que chacun a gardé ou écarté)
+             "prompts": [{"fichier": pr["fichier"], "fin": pr["fin"], "n_articles": len(pr["articles"]),
+                          "articles": [f"{a['domain']} | {a['title_guess']}"
+                                       for a in pr["articles" if args.etape == "principal" else "a_trier"]]}
+                         for pr in prompts],
              "reponses": reponses},
             ensure_ascii=False, indent=1), encoding="utf-8")
     return 0
