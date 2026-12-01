@@ -3,6 +3,8 @@ name: etalonnage-embeddings
 # propose les seuils du worker. Lecture seule : rien n'est écrit en base. Rapport dans le résumé du job.
 
 on:
+  push:   # TEMPORAIRE : premier lancement avant fusion, retiré avant la fusion
+    branches: [etalonnage-embeddings]
   workflow_dispatch:
     inputs:
       jours:
@@ -41,7 +43,7 @@ jobs:
 
       - name: Étalonner
         run: |
-          python tools/etalonner_embeddings.py --jours "$JOURS" --max "$MAX" ${MODELES:+--modeles "$MODELES"} --sortie rapport.md
+          python tools/etalonner_embeddings.py --jours "${JOURS:-3}" --max "${MAX:-800}" ${MODELES:+--modeles "$MODELES"} --sortie rapport.md
           cat rapport.md >> "$GITHUB_STEP_SUMMARY"
         env:
           JOURS: ${{ inputs.jours }}
