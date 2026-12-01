@@ -60,6 +60,8 @@ jobs:
           OPENROUTER_EFFORT_TRI: ${{ vars.OPENROUTER_EFFORT_TRI }}
           OPENROUTER_EFFORT_VERIF: ${{ vars.OPENROUTER_EFFORT_VERIF }}
           VERIFICATION: ${{ vars.VERIFICATION }}
+          OPENROUTER_TEMPERATURE: ${{ vars.OPENROUTER_TEMPERATURE }}
+          EXTRAIT_CHARS: ${{ vars.EXTRAIT_CHARS }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
           CLAUDE_EFFORT: ${{ vars.CLAUDE_EFFORT }}

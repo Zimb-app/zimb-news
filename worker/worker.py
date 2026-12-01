@@ -137,6 +137,11 @@ MAX_TOKENS_OPENROUTER = {"principal": 64000, "tri": 32000, "verification": 32000
 # Vérification des textes avant publication (nouvelles histoires, nouveaux titres, évolutions), relus par un autre
 # modèle que celui qui les a rédigés : auto (défaut) = en mode openrouter seulement ; 1 = toujours ; 0 = jamais
 VERIFICATION = (os.environ.get("VERIFICATION") or "auto").strip().lower()
+# Température des appels OpenRouter : 0 par défaut (rédaction la plus collée aux sources) ; « aucune » = valeur du modèle
+OPENROUTER_TEMPERATURE = (os.environ.get("OPENROUTER_TEMPERATURE") or "0").strip()
+if OPENROUTER_TEMPERATURE.lower() in ("aucune", "none"):
+    OPENROUTER_TEMPERATURE = ""
+EXTRAIT_CHARS = int(os.environ.get("EXTRAIT_CHARS") or 0)   # 0 = automatique, voir taille_extrait()
 MODELES_OPENROUTER: dict[str, list[str]] = {"principal": [], "tri": []}   # rempli par preparer_openrouter()
 
 
@@ -252,11 +257,18 @@ DEBUT_PHRASE = re.compile(r"[.!?»…]\s+(?=[A-ZÀ-ÖØ-Ý«\"“])")
 ARCHIVE_JOURS = 60   # adresse datée (…/2019/07/…) de plus de 60 jours : page d'archive recrawlée, ignorée
 
 
-def extrait(clean: str) -> str:
-    """Extrait envoyé à Claude, pris dans les SNIPPET_CHARS premiers caractères du texte : sans mentions de
+def taille_extrait() -> int:
+    """Longueur des extraits envoyés à l'appel principal et à la relecture : EXTRAIT_CHARS, sinon 700 caractères en
+    mode openrouter (plus de matière, moins de trous comblés par le modèle) et SNIPPET_CHARS en mode anthropic.
+    Seuls SNIPPET_CHARS caractères sont stockés en base, quel que soit ce réglage."""
+    return EXTRAIT_CHARS or (700 if LLM_PROVIDER == "openrouter" else SNIPPET_CHARS)
+
+
+def extrait(clean: str, n: int = SNIPPET_CHARS) -> str:
+    """Extrait pris dans les n premiers caractères du texte (SNIPPET_CHARS : extrait stocké) : sans mentions de
     service, et sans le bout de phrase initial (le texte reconstitué commence souvent au milieu d'une phrase :
     on repart du début de la phrase suivante s'il est dans les 120 premiers caractères)."""
-    s = re.sub(r"\s+", " ", SERVICE.sub(" ", clean[:SNIPPET_CHARS])).strip()
+    s = re.sub(r"\s+", " ", SERVICE.sub(" ", clean[:n])).strip()
     if s and not re.match(r"[A-ZÀ-ÖØ-Ý«\"“]", s):
         m = DEBUT_PHRASE.search(s[:120])
         if m:
@@ -298,6 +310,7 @@ def load_rows(paths: list[Path]) -> list[dict]:
             "domain": domain_of(url).split(":")[0],
             "title_guess": title_from_slug(slug),
             "snippet": extrait(clean),
+            "_extrait": extrait(clean, taille_extrait()),   # envoyé aux modèles, jamais stocké
             "observed_at": date,
             "_slug": slug,
             # empreinte du texte : regroupe les reprises dans le passage et, enregistrée en base, d'un passage à l'autre
@@ -491,6 +504,37 @@ SCHEMA = {
 }
 
 
+# Garde-fous de rédaction, ajoutés au prompt et au schéma quand la relecture est active (mode openrouter par défaut ;
+# en mode anthropic, SYSTEM et SCHEMA restent tels quels) : prudence sur les sujets sensibles, et preuve recopiée
+# mot pour mot dans un extrait, que le worker vérifie lui-même avant toute relecture.
+SYSTEM_GARDE_FOUS = """
+
+8. Prudence sur les sujets sensibles (justice, crimes et faits divers, violences sexuelles, mineurs, terrorisme, guerres et attentats, santé, religion, élections, rumeurs ou accusations visant des personnes) :
+   - présomption d'innocence : une personne soupçonnée, interpellée, mise en examen, poursuivie ou jugée n'est pas « coupable » tant qu'elle n'a pas été condamnée ; reprends exactement le stade de la procédure et le sens du verdict donnés par les extraits ;
+   - attribue ce qui n'est pas établi (« selon la police », « d'après le ministère », « affirme X ») et garde le conditionnel des extraits ; un bilan chiffré se donne avec sa source ;
+   - ne présente jamais une rumeur, une accusation non prouvée ou une fausse information comme un fait : dis que c'est une rumeur ou une accusation, ou n'en parle pas ;
+   - ne nomme ni un mineur ni une victime de violences sexuelles ; aucun détail macabre ou complaisant ;
+   - dans le doute, écris moins : mieux vaut pas d'évolution qu'une évolution inexacte ou imprudente.
+9. Preuve : pour chaque groupe dont tu écris un texte (nouvelle histoire, nouveau titre ou évolution), recopie dans preuve, MOT POUR MOT, un passage de 20 à 200 caractères pris dans le début de texte d'un des nouveaux articles du groupe, qui appuie le fait principal de ton texte. Ne le reformule pas, ne le corrige pas, ne le complète pas. Si aucun passage n'appuie ton texte, n'écris pas ce texte (évolution ou titre vides ; pas de nouvelle histoire). Pour un simple rattachement sans texte, preuve est une chaîne vide."""
+
+
+def garde_fous_actifs() -> bool:
+    return verification_active()
+
+
+def system_principal(garde_fous: bool | None = None) -> str:
+    return SYSTEM + (SYSTEM_GARDE_FOUS if (garde_fous_actifs() if garde_fous is None else garde_fous) else "")
+
+
+def schema_principal(garde_fous: bool | None = None) -> dict:
+    if not (garde_fous_actifs() if garde_fous is None else garde_fous):
+        return SCHEMA
+    groupe = SCHEMA["properties"]["groups"]["items"]
+    return {**SCHEMA, "properties": {"groups": {**SCHEMA["properties"]["groups"], "items": {
+        **groupe, "properties": {**groupe["properties"], "preuve": {"type": "string"}},
+        "required": groupe["required"] + ["preuve"]}}}}
+
+
 def thread_line(t: dict) -> str:
     tags = f" [sujets : {', '.join(t['tags'])}]" if t.get("tags") else ""
     line = f"[#{t['id']}] ({t['category']}){tags} {t['title']} — {t['summary']}"
@@ -545,10 +589,17 @@ def journal_depuis(etat: dict, threads: list[dict], quand: dt.datetime) -> tuple
     return f"JOURNAL DU {quand:%d/%m/%Y %H:%M} UTC :\n" + "\n".join(lignes), etat
 
 
+def texte_extrait(a: dict) -> str:
+    """Extrait envoyé à l'appel principal et à la relecture : long en mode openrouter (voir taille_extrait),
+    identique à l'extrait stocké sinon."""
+    return a.get("_extrait") or a["snippet"]
+
+
 def articles_texte(articles: list[dict], probe_of: dict[int, int] | None = None,
-                   deja_vus: dict[int, int] | None = None) -> str:
+                   deja_vus: dict[int, int] | None = None, court: bool = False) -> str:
     """probe_of : index dans `articles` → histoire à laquelle l'article est déjà rattaché.
-    deja_vus : index → nombre de parutions antérieures d'un texte écarté jusqu'ici, devenu très repris."""
+    deja_vus : index → nombre de parutions antérieures d'un texte écarté jusqu'ici, devenu très repris.
+    court : extraits stockés (SNIPPET_CHARS), pour le tri, au lieu des extraits longs."""
     probe_of, deja_vus = probe_of or {}, deja_vus or {}
     lines = []
     for i, a in enumerate(articles):
@@ -557,7 +608,7 @@ def articles_texte(articles: list[dict], probe_of: dict[int, int] | None = None,
             extra += f" (même texte déjà paru {deja_vus[i]} fois, écarté jusqu'ici)"
         if i in probe_of:
             extra += f" (déjà rattaché à #{probe_of[i]} : indique seulement s'il apporte un fait nouveau)"
-        lines.append(f"[{i}] {a['domain']}{extra} | {a['title_guess']} | {a['snippet']}")
+        lines.append(f"[{i}] {a['domain']}{extra} | {a['title_guess']} | {a['snippet'] if court else texte_extrait(a)}")
     return "NOUVEAUX ARTICLES :\n" + "\n".join(lines)
 
 
@@ -718,7 +769,7 @@ def _attente(retry_after: str | None, defaut: float) -> float:
 
 
 def parametres_sortie(purpose: str, modeles: list[str]) -> dict:
-    """max_tokens et, s'il y a lieu, effort de raisonnement d'un appel OpenRouter.
+    """max_tokens et, s'il y a lieu, effort de raisonnement et température d'un appel OpenRouter.
     max_tokens : MAX_TOKENS_OPENROUTER, plafonné au maximum de sortie du modèle le plus limité de la liste.
     reasoning : seulement si tous les modèles de la liste acceptent le paramètre (avec require_parameters, un
     modèle qui ne l'accepterait pas serait écarté de la requête). Catalogue indisponible : ni plafond ni effort."""
@@ -729,9 +780,14 @@ def parametres_sortie(purpose: str, modeles: list[str]) -> dict:
     fiches = [catalogue.get(m) for m in modeles]
     plafonds = [(f.get("top_provider") or {}).get("max_completion_tokens") for f in fiches if f]
     out = {"max_tokens": min([MAX_TOKENS_OPENROUTER.get(purpose, 16000)] + [p for p in plafonds if p])}
+    def tous(parametre: str) -> bool:
+        return all(f and parametre in (f.get("supported_parameters") or []) for f in fiches)
+
     effort = OPENROUTER_EFFORT.get(purpose)
-    if effort and all(f and "reasoning" in (f.get("supported_parameters") or []) for f in fiches):
+    if effort and tous("reasoning"):
         out["reasoning"] = {"effort": effort}
+    if OPENROUTER_TEMPERATURE and tous("temperature"):
+        out["temperature"] = float(OPENROUTER_TEMPERATURE)
     return out
 
 
@@ -958,7 +1014,7 @@ def preparer_openrouter() -> None:
 
 def ask_claude(content: list[dict], valider=None) -> tuple[list[dict], dict]:
     """Appel principal (Claude ou, en mode openrouter, modèles gratuits) : groupes d'articles."""
-    data, usage = ask_llm(SYSTEM, content, SCHEMA, "principal", valider=valider)
+    data, usage = ask_llm(system_principal(), content, schema_principal(), "principal", valider=valider)
     return data["groups"], usage
 
 
@@ -985,7 +1041,7 @@ SCHEMA_TRI = {
 
 def prompt_tri(articles: list[dict], threads: list[dict]) -> str:
     suivies = "\n".join(f"- {t['title']}" for t in sorted(threads, key=lambda t: t["id"])) or "(aucune)"
-    return f"HISTOIRES DÉJÀ SUIVIES :\n{suivies}\n\n{articles_texte(articles)}"
+    return f"HISTOIRES DÉJÀ SUIVIES :\n{suivies}\n\n{articles_texte(articles, court=True)}"
 
 
 def trier(articles: list[dict], threads: list[dict]) -> tuple[set[int], dict]:
@@ -1024,8 +1080,13 @@ Pour chaque élément, dis s'il est fidèle aux sources :
 - fidele = true seulement si chaque fait du texte proposé (événement, sens d'une décision ou d'un verdict, personnes, lieux, chiffres, dates) figure dans les sources ou, pour une histoire déjà suivie, dans sa présentation ;
 - fidele = false si le texte contredit les sources ou l'histoire (par exemple condamné au lieu d'acquitté, hausse au lieu de baisse, mauvaise personne ou mauvais lieu), s'il ajoute un fait ou un chiffre absent des sources, ou s'il présente une hypothèse ou une rumeur comme un fait établi ;
 - une reformulation, un résumé ou un arrondi fidèle est accepté ; le style et le choix des faits retenus ne sont pas jugés.
-Des « chiffres absents des sources » sont parfois signalés : vérifie s'ils sont justifiés (calcul évident, écriture en lettres) ou inventés.
-Dans le doute, fidele = false. probleme : en une phrase, ce qui est faux ou non appuyé (chaîne vide si l'élément est fidèle).
+Des « chiffres absents des sources » sont parfois signalés : vérifie s'ils sont justifiés (calcul évident, écriture en lettres) ou inventés. Une « citation du rédacteur » est parfois donnée : elle figure bien dans les sources, mais vérifie que le texte proposé dit la même chose qu'elle.
+
+Dis aussi s'il est prudent, même s'il est fidèle :
+- prudent = false s'il présente comme coupable une personne seulement soupçonnée, interpellée, mise en examen, poursuivie ou jugée sans condamnation, ou s'il se trompe sur le stade de la procédure ;
+- prudent = false s'il reprend une rumeur, une accusation non prouvée ou l'affirmation d'une partie (police, armée, gouvernement, plaignant) sans l'attribuer, ou s'il retire le conditionnel des sources ;
+- prudent = false s'il nomme un mineur ou une victime de violences sexuelles, ou s'il contient un détail macabre ou complaisant.
+Dans le doute, fidele = false ou prudent = false. probleme : en une phrase, ce qui est faux, non appuyé ou imprudent (chaîne vide si l'élément est fidèle et prudent).
 Réponds pour chaque élément, avec son numéro."""
 
 SCHEMA_VERIF = {
@@ -1035,8 +1096,9 @@ SCHEMA_VERIF = {
             "type": "array",
             "items": {
                 "type": "object",
-                "properties": {"id": {"type": "integer"}, "fidele": {"type": "boolean"}, "probleme": {"type": "string"}},
-                "required": ["id", "fidele", "probleme"],
+                "properties": {"id": {"type": "integer"}, "fidele": {"type": "boolean"},
+                               "prudent": {"type": "boolean"}, "probleme": {"type": "string"}},
+                "required": ["id", "fidele", "prudent", "probleme"],
                 "additionalProperties": False,
             },
         }
@@ -1068,7 +1130,7 @@ def elements_a_verifier(groups: list[dict], threads: list[dict]) -> list[dict]:
     items = []
     for gi, g in enumerate(groups):
         sources = [m["_a"] for m in g["members"]][:6]
-        base = {"g": gi, "sources": sources}
+        base = {"g": gi, "sources": sources, "preuve": g.get("_preuve")}   # preuve : None si pas de garde-fous
         if not g["thread_id"]:
             items.append({**base, "champ": "nouvelle", "texte": f"{g['title']} — {g['summary']}", "contexte": ""})
             continue
@@ -1088,18 +1150,37 @@ def texte_verification(items: list[dict]) -> str:
                 "evolution": "ÉVOLUTION D'UNE HISTOIRE SUIVIE"}
     blocs = []
     for k, it in enumerate(items):
-        sources_txt = " ".join(f"{a['title_guess']} {a['snippet']}" for a in it["sources"])
+        sources_txt = " ".join(f"{a['title_guess']} {texte_extrait(a)}" for a in it["sources"])
         absents = sorted(chiffres(it["texte"]) - chiffres(sources_txt + " " + it["contexte"]))
         lignes = [f"ÉLÉMENT [{k}] — {libelles[it['champ']]}"]
         if it["contexte"]:
             lignes.append(f"Histoire suivie : {it['contexte']}")
         lignes.append(f"Texte proposé : {it['texte']}")
+        if it.get("preuve"):
+            lignes.append(f"Citation du rédacteur : « {it['preuve']} »")
         if absents:
             lignes.append(f"Chiffres absents des sources : {', '.join(absents)}")
         lignes.append("Sources :")
-        lignes += [f"- {a['domain']} | {a['title_guess']} | {a['snippet']}" for a in it["sources"]]
+        lignes += [f"- {a['domain']} | {a['title_guess']} | {texte_extrait(a)}" for a in it["sources"]]
         blocs.append("\n".join(lignes))
     return "\n\n".join(blocs)
+
+
+def _normaliser(s: str) -> str:
+    s = unicodedata.normalize("NFKC", s or "").lower()
+    for avant, apres in (("’", "'"), ("‘", "'"), ("`", "'"), ("«", '"'), ("»", '"'), ("“", '"'), ("”", '"'),
+                         ("–", "-"), ("—", "-")):
+        s = s.replace(avant, apres)
+    return re.sub(r"\s+", " ", s).strip(" .,;:!?\"'")
+
+
+def citation_trouvee(preuve: str, sources: list[dict]) -> bool:
+    """La preuve figure-t-elle mot pour mot dans les extraits (ou titres) des sources ? Typographie normalisée
+    (apostrophes, guillemets, espaces, casse) ; « … » sépare des morceaux, qui doivent tous y figurer.
+    Au moins 20 caractères en tout."""
+    texte = _normaliser(" ".join(f"{a['title_guess']} {texte_extrait(a)} {a['snippet']}" for a in sources))
+    morceaux = [m for m in (_normaliser(p) for p in re.split(r"\[?…\]?|\.\.\.", preuve or "")) if m]
+    return sum(len(m) for m in morceaux) >= 20 and all(m in texte for m in morceaux)
 
 
 def verifier_verdicts(data: dict, n: int) -> None:
@@ -1123,28 +1204,42 @@ def modeles_verification(auteur: str) -> list[str] | None:
 def verifier_textes(groups: list[dict], articles: list[dict], threads: list[dict], auteur: str,
                     ignored: set[int] | None = None, *, modeles: list[str] | None = None,
                     fournisseur: str | None = None) -> tuple[list[dict], dict]:
-    """Relit les textes des groupes (voir plus haut) et retire ceux jugés infidèles.
+    """Relit les textes des groupes (voir plus haut) et retire ceux jugés infidèles ou imprudents.
+    Avec les garde-fous (groupes porteurs d'une preuve), un texte dont la preuve manque ou ne figure pas mot pour mot
+    dans ses extraits est refusé d'office, sans relecture.
     `articles` : articles envoyés à l'appel principal ; `ignored` reçoit ceux d'une nouvelle histoire refusée.
-    Retourne (groupes conservés, relevé : nombre d'éléments relus, refusés, consommation, modèle, refus)."""
+    Retourne (groupes conservés, relevé : éléments relus, refusés, dont sans preuve valable, consommation, modèle,
+    refus)."""
     items = elements_a_verifier(groups, threads)
-    stats = {"verif_elements": len(items), "verif_rejets": 0, "verif_input_tokens": 0, "verif_output_tokens": 0,
-             "verif_modele": "", "refus": []}
+    stats = {"verif_elements": len(items), "verif_rejets": 0, "verif_rejets_citation": 0, "verif_input_tokens": 0,
+             "verif_output_tokens": 0, "verif_modele": "", "refus": []}
     if not items:
         return groups, stats
-    data, u = ask_llm(SYSTEM_VERIF, texte_verification(items), SCHEMA_VERIF, "verification",
-                      fournisseur=fournisseur, modeles=modeles or modeles_verification(auteur),
-                      valider=lambda d: verifier_verdicts(d, len(items)))
-    stats.update(verif_input_tokens=u.get("input_tokens", 0), verif_output_tokens=u.get("output_tokens", 0),
-                 verif_modele=u.get("model", ""))
-    verdicts = {v["id"]: v for v in data["verdicts"]}
-    refusees = set()
+    problemes: dict[int, str] = {}
     for k, it in enumerate(items):
-        v = verdicts.get(k) or {"fidele": False, "probleme": "pas de verdict"}
-        if v["fidele"] is True:
-            continue
+        if it["preuve"] is not None and not citation_trouvee(it["preuve"], it["sources"]):
+            problemes[k] = ("pas de citation" if not it["preuve"]
+                            else f"citation introuvable dans les extraits : « {it['preuve'][:150]} »")
+    stats["verif_rejets_citation"] = len(problemes)
+    a_relire = [k for k in range(len(items)) if k not in problemes]
+    if a_relire:
+        sous = [items[k] for k in a_relire]
+        data, u = ask_llm(SYSTEM_VERIF, texte_verification(sous), SCHEMA_VERIF, "verification",
+                          fournisseur=fournisseur, modeles=modeles or modeles_verification(auteur),
+                          valider=lambda d: verifier_verdicts(d, len(sous)))
+        stats.update(verif_input_tokens=u.get("input_tokens", 0), verif_output_tokens=u.get("output_tokens", 0),
+                     verif_modele=u.get("model", ""))
+        verdicts = {v["id"]: v for v in data["verdicts"]}
+        for j, k in enumerate(a_relire):
+            v = verdicts.get(j) or {"fidele": False, "prudent": False, "probleme": "pas de verdict"}
+            if v.get("fidele") is not True or v.get("prudent") is not True:
+                problemes[k] = (v.get("probleme") or "").strip() or ("imprudent" if v.get("fidele") else "infidèle")
+    refusees = set()
+    for k in sorted(problemes):
+        it, probleme = items[k], problemes[k]
         stats["verif_rejets"] += 1
-        stats["refus"].append({"champ": it["champ"], "texte": it["texte"][:300], "probleme": v["probleme"][:300]})
-        log(f"  ✗ {it['champ']} refusé à la relecture ({v['probleme'][:200]}) : {it['texte'][:160]}")
+        stats["refus"].append({"champ": it["champ"], "texte": it["texte"][:300], "probleme": probleme[:300]})
+        log(f"  ✗ {it['champ']} refusé à la relecture ({probleme[:200]}) : {it['texte'][:160]}")
         g = groups[it["g"]]
         if it["champ"] == "nouvelle":
             refusees.add(it["g"])
@@ -1199,6 +1294,7 @@ def build_groups(raw: list[dict], articles: list[dict], known_ids: set[int],
             "category": g["category"],
             "tags": clean_tags(g.get("tags") or []),
             "members": members,
+            **({"_preuve": str(g["preuve"]).strip()} if "preuve" in g else {}),   # vérifiée, jamais stockée
         })
     return groups
 
@@ -1514,13 +1610,13 @@ def main() -> int:
                                                     "model": usage["model"], "groups": []}})
             raise
         if verif["verif_elements"]:
-            log(f"Relecture par {verif['verif_modele']} : {verif['verif_rejets']}/{verif['verif_elements']} "
-                f"texte(s) refusé(s)")
+            log(f"Relecture par {verif['verif_modele'] or '(aucun appel)'} : {verif['verif_rejets']}/"
+                f"{verif['verif_elements']} texte(s) refusé(s), dont {verif['verif_rejets_citation']} sans preuve valable")
     groups = merge_auto(groups, routing["auto"], articles, threads, routing["reprises"])
     payload = {
         **base, **usage, "status": "ok",
         "articles": [public_fields(m["_a"]) for g in groups for m in g["members"]],
-        "groups": [{**{k: v for k, v in g.items() if k != "auto"},
+        "groups": [{**{k: v for k, v in g.items() if k != "auto" and not k.startswith("_")},
                     "members": [{"url": m["url"], "mirror": m["mirror"]} for m in g["members"]]}
                    for g in groups],
     }

@@ -69,6 +69,8 @@ jobs:
           OPENROUTER_TIMEOUT: ${{ vars.OPENROUTER_TIMEOUT }}
           OPENROUTER_EFFORT: ${{ vars.OPENROUTER_EFFORT }}
           OPENROUTER_EFFORT_TRI: ${{ vars.OPENROUTER_EFFORT_TRI }}
+          OPENROUTER_EFFORT_VERIF: ${{ vars.OPENROUTER_EFFORT_VERIF }}
+          OPENROUTER_TEMPERATURE: ${{ vars.OPENROUTER_TEMPERATURE }}
           EMBED_CACHE: .cache/fastembed
 
       - uses: actions/upload-artifact@v4
