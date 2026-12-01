@@ -68,13 +68,29 @@ CACHE_MINUTES = 55       # sans appel depuis plus longtemps, le cache a expiré 
 JOURNAL_MAX = 40         # entrées de journal avant reconstruction
 CACHE = {"type": "ephemeral", "ttl": "1h"}
 
-# Embeddings (modèle libre, exécuté dans le worker) — seuils calibrés sur les histoires réelles :
-# article ↔ bonne histoire ≈ 0,68 (médiane), article ↔ meilleure mauvaise histoire ≈ 0,36
-EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+# Embeddings : « local » (modèle libre exécuté dans le worker) ou « openrouter » (baai/bge-m3 par défaut, ~0,01 $ par
+# million de tokens, soit ~0,50 $/mois ; un appel par lot de textes) ; « auto » (défaut) = openrouter si
+# OPENROUTER_API_KEY est défini, local sinon. Si OpenRouter ne répond pas, le passage continue sans rattachement
+# automatique ni rangement (tout part au LLM) : on ne mélange jamais deux modèles, leurs seuils diffèrent.
+# Seuils étalonnés sur les rattachements réels (tools/etalonner_embeddings.py, 01/12/2026), propres à chaque modèle :
+# - local  : règle 0,65 / marge 0,10 → 97 % des rattachements automatiques justes, 59 % des articles sans LLM ;
+# - bge-m3 : règle 0,69 / marge 0,15 → 99 % justes, 50 % sans LLM (exactitude 89 % contre 82 % pour le local).
+EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"   # modèle local
 EMBED_CACHE = os.environ.get("EMBED_CACHE") or None
-AUTO_ATTACH = float(os.environ.get("AUTO_ATTACH") or 0.65)   # rattachement sans Claude au-dessus de ce score…
-AUTO_MARGIN = 0.10                                           # …et avec cette avance sur la 2e histoire
-EMPREINTE_SIM = 0.45     # texte déjà vu sous un autre slug : rattaché à la même histoire si l'article lui ressemble assez
+_fournisseur_embed = (os.environ.get("EMBED_PROVIDER") or "auto").strip().lower()
+EMBED_PROVIDER = ("openrouter" if os.environ.get("OPENROUTER_API_KEY") else "local") \
+    if _fournisseur_embed == "auto" else _fournisseur_embed
+EMBED_MODEL_OPENROUTER = os.environ.get("EMBED_MODEL") or "baai/bge-m3"
+SEUILS_EMBED = {   # auto : score minimal ; marge : avance sur la 2e histoire ; empreinte : voir EMPREINTE_SIM
+    "local": {"auto": 0.65, "marge": 0.10, "empreinte": 0.45},
+    "baai/bge-m3": {"auto": 0.69, "marge": 0.15, "empreinte": 0.53},
+}
+# modèle OpenRouter non étalonné : seuils de bge-m3 par défaut (à régler par AUTO_ATTACH, AUTO_MARGIN, EMPREINTE_SIM)
+_seuils = SEUILS_EMBED.get("local" if EMBED_PROVIDER == "local" else EMBED_MODEL_OPENROUTER, SEUILS_EMBED["baai/bge-m3"])
+AUTO_ATTACH = float(os.environ.get("AUTO_ATTACH") or _seuils["auto"])     # rattachement sans LLM au-dessus de ce score…
+AUTO_MARGIN = float(os.environ.get("AUTO_MARGIN") or _seuils["marge"])    # …et avec cette avance sur la 2e histoire
+# texte déjà vu sous un autre slug : rattaché à la même histoire si l'article lui ressemble assez
+EMPREINTE_SIM = float(os.environ.get("EMPREINTE_SIM") or _seuils["empreinte"])
 # Texte déjà écarté par Claude : plus jamais réanalysé, sauf s'il devient très repris — au moins REPRISES_SEUIL
 # parutions en tout, et deux fois plus qu'à sa dernière analyse (on le revoit à 3, 6, 12… parutions, pas à chaque copie)
 REPRISES_SEUIL = 3
@@ -348,14 +364,45 @@ def group_mirrors(rows: list[dict]) -> list[dict]:
 _embedder = None
 
 
-def embed(texts: list[str]) -> np.ndarray:
-    """Vecteurs normalisés (similarité cosinus = produit scalaire)."""
+_vecteurs: dict[str, np.ndarray] = {}   # embeddings OpenRouter déjà obtenus pendant ce passage (histoires relues 2 fois)
+EMBED_LOT = 128
+
+
+def embed(texts: list[str], fournisseur: str | None = None) -> np.ndarray:
+    """Vecteurs normalisés (similarité cosinus = produit scalaire), par le modèle local ou par OpenRouter
+    (EMBED_PROVIDER). En cas d'échec d'OpenRouter : exception, à l'appelant de continuer sans embeddings."""
+    if (fournisseur or EMBED_PROVIDER) == "openrouter":
+        return _embed_openrouter(texts)
     global _embedder
     if _embedder is None:
         from fastembed import TextEmbedding
         _embedder = TextEmbedding(EMBED_MODEL, cache_dir=EMBED_CACHE)
     m = np.array(list(_embedder.embed(texts)), dtype=np.float32)
     return m / np.clip(np.linalg.norm(m, axis=1, keepdims=True), 1e-9, None)
+
+
+def _embed_openrouter(texts: list[str]) -> np.ndarray:
+    manquants = list(dict.fromkeys(t for t in texts if t not in _vecteurs))
+    for i in range(0, len(manquants), EMBED_LOT):
+        lot = manquants[i:i + EMBED_LOT]
+        for essai in range(3):
+            r = httpx.post(f"{OPENROUTER_API}/embeddings", timeout=60, json={"model": EMBED_MODEL_OPENROUTER, "input": lot},
+                           headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"})
+            if r.status_code in (429, 502, 503) and essai < 2:
+                time.sleep(_attente(r.headers.get("retry-after"), 5.0 * (essai + 1)))
+                continue
+            break
+        try:
+            corps = r.json()
+        except ValueError:
+            corps = {}
+        donnees = corps.get("data") if isinstance(corps, dict) else None
+        if r.status_code >= 400 or not isinstance(donnees, list) or len(donnees) != len(lot):
+            raise RuntimeError(f"embeddings OpenRouter {r.status_code} : {str(corps.get('error') if isinstance(corps, dict) else r.text)[:200]}")
+        for d in donnees:
+            v = np.array(d["embedding"], dtype=np.float32)
+            _vecteurs[lot[d["index"]]] = v / max(float(np.linalg.norm(v)), 1e-9)
+    return np.array([_vecteurs[t] for t in texts], dtype=np.float32).reshape(len(texts), -1)
 
 
 def filtrer_sources(articles: list[dict], ignorees: set[str]) -> tuple[list[dict], list[dict]]:
@@ -391,11 +438,15 @@ def route_articles(articles: list[dict], threads: list[dict], connues: dict | No
     - to_claude (dont les sondes) : décision par Claude."""
     connues = connues or {}
     S = A = None
-    if articles:
-        A = embed([f"{a['title_guess']}. {a['snippet']}" for a in articles])
-    if articles and threads:
-        T = embed([f"{t['title']}. {t['summary']}" for t in threads])
-        S = A @ T.T
+    try:
+        if articles:
+            A = embed([f"{a['title_guess']}. {a['snippet']}" for a in articles])
+        if articles and threads:
+            T = embed([f"{t['title']}. {t['summary']}" for t in threads])
+            S = A @ T.T
+    except Exception as e:   # embeddings indisponibles : tout part au LLM (plus long, toujours juste)
+        log(f"  ! embeddings indisponibles ({str(e)[:200]}) : ni rattachement automatique ni rangement à ce passage")
+        S = A = None
     col = {t["id"]: j for j, t in enumerate(threads)}
 
     reprises: dict[int, list[int]] = {}
@@ -1375,8 +1426,12 @@ def candidats_doublons(groups: list[dict], threads: list[dict], seuil: float | N
     nouvelles = [gi for gi, g in enumerate(groups) if not g["thread_id"]]
     if not nouvelles or not threads:
         return {}
-    N = embed([f"{groups[gi]['title']}. {groups[gi]['summary']}" for gi in nouvelles])
-    T = embed([f"{t['title']}. {t['summary']}" for t in threads])
+    try:
+        N = embed([f"{groups[gi]['title']}. {groups[gi]['summary']}" for gi in nouvelles])
+        T = embed([f"{t['title']}. {t['summary']}" for t in threads])
+    except Exception as e:   # pas de candidates : les nouvelles histoires suivent la relecture normale
+        log(f"  ! embeddings indisponibles pour les doublons ({str(e)[:200]})")
+        return {}
     S = N @ T.T
     out = {}
     for r, gi in enumerate(nouvelles):
@@ -1694,6 +1749,8 @@ def main() -> int:
         except (RuntimeError, httpx.HTTPError) as e:
             log(f"::error::OpenRouter : {e}")
             return 1
+    log(f"Embeddings : {EMBED_MODEL_OPENROUTER + ' (OpenRouter)' if EMBED_PROVIDER == 'openrouter' else 'modèle local'}"
+        f", rattachement automatique ≥ {AUTO_ATTACH:.2f} avec {AUTO_MARGIN:.2f} d'avance, empreintes ≥ {EMPREINTE_SIM:.2f}")
     http = httpx.Client(timeout=60)
 
     files = list_recent_files(http, started)
@@ -1897,6 +1954,7 @@ def main() -> int:
             "cache": bool(manif and manif["cache"]) and LLM_PROVIDER == "anthropic",
             "gardes": sum(1 for g in groups for m in g["members"] if not m["mirror"]),
             "paquets": len(paquets) if paquets else 0,
+            "embeddings": EMBED_MODEL_OPENROUTER if EMBED_PROVIDER == "openrouter" else "local",
             **{k: v for k, v in verif.items() if k != "refus"},
             **{k: v for k, v in doublons.items() if k != "fusions"},
             **({"doublons_fusions": doublons["fusions"][:10]} if doublons.get("fusions") else {}),

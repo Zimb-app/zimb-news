@@ -78,4 +78,8 @@ jobs:
           RATTRAPAGE_HEURES: ${{ vars.RATTRAPAGE_HEURES }}
           REPRENDRE_DEPUIS: ${{ inputs.reprendre_depuis }}
           AUTO_ATTACH: ${{ vars.AUTO_ATTACH }}
+          AUTO_MARGIN: ${{ vars.AUTO_MARGIN }}
+          EMPREINTE_SIM: ${{ vars.EMPREINTE_SIM }}
+          EMBED_PROVIDER: ${{ vars.EMBED_PROVIDER }}
+          EMBED_MODEL: ${{ vars.EMBED_MODEL }}
           EMBED_CACHE: .cache/fastembed

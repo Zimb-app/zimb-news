@@ -224,8 +224,12 @@ def doublons_probables(groupes: list[dict], threads: list[dict]) -> dict:
     la plus proche, et son titre. Clé : id() du groupe."""
     if not groupes or not threads:
         return {}
-    A = w.embed([f"{g['title']}. {g['summary']}" for g in groupes])
-    T = w.embed([f"{t['title']}. {t['summary']}" for t in threads])
+    try:
+        A = w.embed([f"{g['title']}. {g['summary']}" for g in groupes])
+        T = w.embed([f"{t['title']}. {t['summary']}" for t in threads])
+    except Exception as e:   # noté dans le journal : pas de mesure des doublons
+        w.log(f"Doublons probables non mesurés (embeddings indisponibles : {str(e)[:200]})")
+        return {}
     S = A @ T.T
     return {id(g): (float(S[k].max()), threads[int(S[k].argmax())]["title"]) for k, g in enumerate(groupes)}
 
