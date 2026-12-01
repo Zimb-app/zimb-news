@@ -390,9 +390,10 @@ def route_articles(articles: list[dict], threads: list[dict], connues: dict | No
     - auto     : rattachement automatique par embeddings ;
     - to_claude (dont les sondes) : décision par Claude."""
     connues = connues or {}
-    S = None
-    if articles and threads:
+    S = A = None
+    if articles:
         A = embed([f"{a['title_guess']}. {a['snippet']}" for a in articles])
+    if articles and threads:
         T = embed([f"{t['title']}. {t['summary']}" for t in threads])
         S = A @ T.T
     col = {t["id"]: j for j, t in enumerate(threads)}
@@ -438,7 +439,65 @@ def route_articles(articles: list[dict], threads: list[dict], connues: dict | No
         "auto": {threads[j]["id"]: ks for j, ks in auto.items()},
         "probes": {k: threads[j]["id"] for k, j in probes.items()},
         "to_claude": sorted(rest + list(probes)),
+        "A": A, "S": S,   # vecteurs des articles et similarités article ↔ histoire (rangement des articles)
     }
+
+
+# Rangement des articles avant l'appel principal (mode openrouter par défaut) : les articles proches entre eux sont
+# présentés ensemble, chaque paquet avec ses histoires suivies les plus proches, et le manifeste ne garde que ces
+# histoires. Le modèle confirme ou corrige des regroupements au lieu de tout comparer avec tout : moins de raisonnement,
+# un prompt plus court. Le rangement n'est qu'une suggestion, que le prompt l'autorise à défaire.
+RANGEMENT = (os.environ.get("RANGEMENT") or "auto").strip().lower()   # auto = comme VERIFICATION ; 1 ; 0
+PAQUET_SIM = float(os.environ.get("PAQUET_SIM") or 0.62)              # ressemblance article ↔ paquet pour les ranger ensemble
+CANDIDATES_PAQUET = int(os.environ.get("CANDIDATES_PAQUET") or 6)     # histoires proposées par paquet
+
+
+def rangement_actif() -> bool:
+    if RANGEMENT in ("1", "oui", "true"):
+        return True
+    if RANGEMENT in ("0", "non", "false"):
+        return False
+    return verification_active()
+
+
+def ranger(ks: list[int], A: np.ndarray, S: np.ndarray | None, threads: list[dict],
+           probes: dict[int, int] | None = None) -> tuple[list[int], list[dict]]:
+    """Range les articles `ks` (indices dans `articles`) en paquets de proximité : chaque article rejoint le paquet
+    dont le centre lui ressemble le plus s'il dépasse PAQUET_SIM, sinon en ouvre un. Paquets du plus grand au plus
+    petit ; histoires candidates d'un paquet : les CANDIDATES_PAQUET plus proches de ses articles, plus celles
+    auxquelles ses sondes sont déjà rattachées. Retourne (nouvel ordre de ks, paquets {ks, candidates})."""
+    probes = probes or {}
+    paquets: list[dict] = []
+    for k in ks:
+        v = A[k]
+        meilleur = max(paquets, key=lambda p: float(p["centre"] @ v), default=None)
+        if meilleur is not None and float(meilleur["centre"] @ v) >= PAQUET_SIM:
+            meilleur["ks"].append(k)
+            meilleur["somme"] = meilleur["somme"] + v
+            meilleur["centre"] = meilleur["somme"] / max(float(np.linalg.norm(meilleur["somme"])), 1e-9)
+        else:
+            paquets.append({"ks": [k], "somme": v.copy(), "centre": v})
+    paquets.sort(key=lambda p: -len(p["ks"]))
+    out = []
+    for p in paquets:
+        candidates = []
+        if S is not None and len(threads):
+            score = S[p["ks"]].max(axis=0)
+            candidates = [threads[j]["id"] for j in np.argsort(-score)[:CANDIDATES_PAQUET]]
+        candidates += [probes[k] for k in p["ks"] if k in probes and probes[k] not in candidates]
+        out.append({"ks": p["ks"], "candidates": candidates})
+    return [k for p in out for k in p["ks"]], out
+
+
+def manifeste_reduit(threads: list[dict], ids: set[int], known_tags: list[dict], quand: dt.datetime) -> dict:
+    """Manifeste limité aux histoires candidates (rangement), neuf à chaque passage : pas de cache en mode openrouter,
+    donc rien à gagner au journal ; il n'est pas enregistré en base."""
+    retenues = [t for t in threads if t["id"] in ids]
+    texte, etat = construire_manifeste(retenues, known_tags, quand)
+    texte = texte.replace("HISTOIRES DÉJÀ SUIVIES :", "HISTOIRES DÉJÀ SUIVIES (seules les plus proches des nouveaux "
+                          "articles sont listées) :", 1)
+    return {"id": None, "texte": texte, "journal": [], "ajout": "", "etat": etat, "cache": False, "persister": False,
+            "info": f"manifeste réduit : {len(retenues)}/{len(threads)} histoires proches des articles"}
 
 
 def public_fields(a: dict) -> dict:
@@ -596,20 +655,34 @@ def texte_extrait(a: dict) -> str:
 
 
 def articles_texte(articles: list[dict], probe_of: dict[int, int] | None = None,
-                   deja_vus: dict[int, int] | None = None, court: bool = False) -> str:
+                   deja_vus: dict[int, int] | None = None, court: bool = False,
+                   paquets: list[dict] | None = None) -> str:
     """probe_of : index dans `articles` → histoire à laquelle l'article est déjà rattaché.
     deja_vus : index → nombre de parutions antérieures d'un texte écarté jusqu'ici, devenu très repris.
-    court : extraits stockés (SNIPPET_CHARS), pour le tri, au lieu des extraits longs."""
+    court : extraits stockés (SNIPPET_CHARS), pour le tri, au lieu des extraits longs.
+    paquets : rangement des articles ({ids : index dans `articles`, candidates : histoires proches}), voir ranger()."""
     probe_of, deja_vus = probe_of or {}, deja_vus or {}
-    lines = []
-    for i, a in enumerate(articles):
+
+    def ligne(i: int) -> str:
+        a = articles[i]
         extra = f" (+{len(a['mirrors'])} reprises)" if a["mirrors"] else ""
         if i in deja_vus:
             extra += f" (même texte déjà paru {deja_vus[i]} fois, écarté jusqu'ici)"
         if i in probe_of:
             extra += f" (déjà rattaché à #{probe_of[i]} : indique seulement s'il apporte un fait nouveau)"
-        lines.append(f"[{i}] {a['domain']}{extra} | {a['title_guess']} | {a['snippet'] if court else texte_extrait(a)}")
-    return "NOUVEAUX ARTICLES :\n" + "\n".join(lines)
+        return f"[{i}] {a['domain']}{extra} | {a['title_guess']} | {a['snippet'] if court else texte_extrait(a)}"
+
+    if not paquets:
+        return "NOUVEAUX ARTICLES :\n" + "\n".join(ligne(i) for i in range(len(articles)))
+    lignes = ["NOUVEAUX ARTICLES, rangés par proximité de sujet. Ce rangement automatique n'est qu'une suggestion : "
+              "un paquet peut mêler plusieurs événements, ou un même événement être réparti sur plusieurs paquets ; "
+              "regroupe et rattache selon le contenu des articles."]
+    for p in paquets:
+        proches = ", ".join(f"#{c}" for c in p["candidates"]) or "aucune"
+        titre = f"Paquet de {len(p['ids'])} articles proches" if len(p["ids"]) > 1 else "Article seul"
+        lignes.append(f"\n— {titre} (histoires suivies les plus proches : {proches}) :")
+        lignes += [ligne(i) for i in p["ids"]]
+    return "\n".join(lignes)
 
 
 def prompt_blocks(manifeste: str, journal: list[str], articles: str, cache: bool) -> list[dict]:
@@ -1703,9 +1776,20 @@ def main() -> int:
         log(f"  ! {len(routing['to_claude']) - len(garde)} article(s) au-delà de {MAX_ARTICLES} non analysé(s)")
         routing["to_claude"] = garde
 
+    # Rangement (mode openrouter par défaut) : articles proches ensemble, chaque paquet avec ses histoires candidates
+    paquets_k = None
+    if rangement_actif() and routing["to_claude"] and routing["A"] is not None:
+        routing["to_claude"], paquets_k = ranger(routing["to_claude"], routing["A"], routing["S"], threads,
+                                                 routing["probes"])
     prompt_articles = [articles[k] for k in routing["to_claude"]]
     probe_of = {i: routing["probes"][k] for i, k in enumerate(routing["to_claude"]) if k in routing["probes"]}
     deja_vus = {i: routing["deja_vus"][k] for i, k in enumerate(routing["to_claude"]) if k in routing["deja_vus"]}
+    paquets = None
+    if paquets_k:
+        position = {k: i for i, k in enumerate(routing["to_claude"])}
+        paquets = [{"ids": [position[k] for k in p["ks"]], "candidates": p["candidates"]} for p in paquets_k]
+        log(f"Rangement : {len(paquets)} paquet(s) pour {len(prompt_articles)} article(s), "
+            f"{len({c for p in paquets for c in p['candidates']})} histoire(s) candidate(s)")
     n_auto = sum(len(ks) for ks in routing["auto"].values())
     n_rep = sum(len(ks) for ks in routing["reprises"].values())
     log(f"Empreintes : {n_rep} texte(s) déjà traité(s) rattaché(s) à {len(routing['reprises'])} histoire(s), "
@@ -1715,9 +1799,17 @@ def main() -> int:
 
     manif, content = None, []
     if prompt_articles:
-        manif = preparer_manifeste(http, threads, started, regulier)
+        if paquets:   # manifeste limité aux histoires candidates, neuf à chaque passage
+            try:
+                known_tags = rpc(http, "week_topics", {"days": 7, "lim": KNOWN_TAGS, "min_threads": 1})
+            except RuntimeError as e:
+                log(f"Sujets de la semaine indisponibles : {e}")
+                known_tags = []
+            manif = manifeste_reduit(threads, {c for p in paquets for c in p["candidates"]}, known_tags, started)
+        else:
+            manif = preparer_manifeste(http, threads, started, regulier)
         journal = manif["journal"] + ([manif["ajout"]] if manif["ajout"] else [])
-        texte_articles = articles_texte(prompt_articles, probe_of, deja_vus)
+        texte_articles = articles_texte(prompt_articles, probe_of, deja_vus, paquets=paquets)
         content = prompt_blocks(manif["texte"], journal, texte_articles, manif["cache"])
         log(f"Prompt : {manif['info']} — manifeste {len(manif['texte']):,} car., "
             f"journal {sum(map(len, journal)):,} car. (dont {len(manif['ajout']):,} nouveaux), "
@@ -1804,6 +1896,7 @@ def main() -> int:
             "nouveau_manifeste": bool(manif and manif["id"] is None),
             "cache": bool(manif and manif["cache"]) and LLM_PROVIDER == "anthropic",
             "gardes": sum(1 for g in groups for m in g["members"] if not m["mirror"]),
+            "paquets": len(paquets) if paquets else 0,
             **{k: v for k, v in verif.items() if k != "refus"},
             **{k: v for k, v in doublons.items() if k != "fusions"},
             **({"doublons_fusions": doublons["fusions"][:10]} if doublons.get("fusions") else {}),

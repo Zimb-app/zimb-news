@@ -64,6 +64,9 @@ jobs:
           EXTRAIT_CHARS: ${{ vars.EXTRAIT_CHARS }}
           DOUBLONS: ${{ vars.DOUBLONS }}
           DOUBLON_SIM: ${{ vars.DOUBLON_SIM }}
+          RANGEMENT: ${{ vars.RANGEMENT }}
+          PAQUET_SIM: ${{ vars.PAQUET_SIM }}
+          CANDIDATES_PAQUET: ${{ vars.CANDIDATES_PAQUET }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
           CLAUDE_EFFORT: ${{ vars.CLAUDE_EFFORT }}

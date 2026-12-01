@@ -54,8 +54,10 @@ NOUVELLE = "nouvelle"
 
 # --------------------------------------------------------------------------- Prompts (lecture seule)
 
-def preparer_prompts(http: httpx.Client, n: int, threads: list[dict], known_tags: list[dict]) -> list[dict]:
-    """Prompts des N dernières fenêtres déjà traitées par le worker, construits comme dans un passage."""
+def preparer_prompts(http: httpx.Client, n: int, threads: list[dict], known_tags: list[dict],
+                     rangement: bool = False) -> list[dict]:
+    """Prompts des N dernières fenêtres déjà traitées par le worker, construits comme dans un passage.
+    rangement : ajoute la variante rangée (articles par paquets de proximité, manifeste réduit aux candidates)."""
     maintenant = dt.datetime.now(dt.timezone.utc)
     files = w.list_recent_files(http, maintenant)
     previous, _, _ = w.etat_passages(http)
@@ -83,6 +85,18 @@ def preparer_prompts(http: httpx.Client, n: int, threads: list[dict], known_tags
                 "principal": w.prompt_blocks(manifeste, [], w.articles_texte(envoyes, probe_of), False),
                 "tri": w.prompt_tri(a_trier, threads),
             })
+            if rangement and ks and routing["A"] is not None:   # mêmes articles, rangés comme dans le worker
+                ordre, paquets_k = w.ranger(ks, routing["A"], routing["S"], threads, routing["probes"])
+                position = {k: i for i, k in enumerate(ordre)}
+                paquets = [{"ids": [position[k] for k in p["ks"]], "candidates": p["candidates"]} for p in paquets_k]
+                retenues = {c for p in paquets for c in p["candidates"]}
+                envoyes_r = [articles[k] for k in ordre]
+                probe_r = {i: routing["probes"][k] for i, k in enumerate(ordre) if k in routing["probes"]}
+                manif_r = w.manifeste_reduit(threads, retenues, known_tags, maintenant)
+                prompts[-1]["rangé"] = {
+                    "articles": envoyes_r, "n_paquets": len(paquets), "n_histoires": len(retenues),
+                    "principal": w.prompt_blocks(manif_r["texte"], [],
+                                                 w.articles_texte(envoyes_r, probe_r, paquets=paquets), False)}
             w.log(f"Fenêtre {fin:%d/%m %H:%M} UTC : {len(envoyes)} article(s) pour l'appel principal "
                   f"(dont {len(probe_of)} sonde(s)), {len(a_trier)} pour le tri")
     return prompts
@@ -410,6 +424,8 @@ def main() -> int:
     p.add_argument("--extrait", type=int, default=700, help="longueur des extraits envoyés (défaut 700, comme le "
                                                              "worker en mode openrouter)")
     p.add_argument("--pieges", type=int, default=12, help="textes piégés soumis à chaque relecteur (0 : aucun)")
+    p.add_argument("--variantes", default="brut", help="appel principal : brut, rangé (articles par paquets de "
+                                                       "proximité, manifeste réduit), ou brut,rangé pour comparer")
     p.add_argument("--sans-relecture", action="store_true",
                    help="ne pas faire relire les textes de chaque modèle (appel principal)")
     args = p.parse_args()
@@ -448,23 +464,34 @@ def main() -> int:
     except RuntimeError:
         known_tags = []
     histoires = {t["id"] for t in threads}
-    prompts = [pr for pr in preparer_prompts(http, args.n, threads, known_tags)
+    variantes = [{"range": "rangé"}.get(v.strip(), v.strip()) for v in args.variantes.split(",")
+                 if v.strip()] if args.etape == "principal" else ["brut"]
+    prompts = [pr for pr in preparer_prompts(http, args.n, threads, known_tags, rangement="rangé" in variantes)
                if pr["articles" if args.etape == "principal" else "a_trier"]]
     if not prompts:
         w.log("Aucun prompt à rejouer (pas de fenêtre déjà traitée avec des articles à envoyer).")
         return 1
+    prompts_r = [{**pr, "articles": pr["rangé"]["articles"], "principal": pr["rangé"]["principal"]}
+                 for pr in prompts if "rangé" in pr]
+    if "rangé" in variantes and len(prompts_r) != len(prompts):
+        w.log("Variante rangée incomplète : ignorée.")
+        variantes = [v for v in variantes if v != "rangé"]
     w.log(f"{len(prompts)} prompt(s), {len(threads)} histoires actives ; référence {reference} ; "
-          f"candidats : {', '.join(candidats)}")
+          f"candidats : {', '.join(candidats)} ; variantes : {', '.join(variantes)}")
 
-    # Référence, puis chaque candidat sur chaque prompt
-    reponses: dict[str, list[dict]] = {}
+    # Référence (prompt brut), puis chaque candidat sur chaque prompt de chaque variante
+    jeux: dict[str, tuple[str, list[dict]]] = {}   # clé du rapport → (modèle, prompts)
     if claude:
-        reponses[reference] = [appeler(reference, "anthropic", pr, args.etape) for pr in prompts]
+        jeux[reference] = (reference, prompts)
     for modele in candidats:
-        reponses[modele] = []
-        for pr in prompts:
-            w.log(f"{modele} ← {pr['fichier'].rsplit('/', 1)[-1]}")
-            reponses[modele].append(appeler(modele, fournisseur_de(modele), pr, args.etape))
+        for v in variantes:
+            jeux[modele if v == "brut" else f"{modele} · rangé"] = (modele, prompts if v == "brut" else prompts_r)
+    reponses: dict[str, list[dict]] = {}
+    for cle, (modele, jeu) in jeux.items():
+        reponses[cle] = []
+        for pr in jeu:
+            w.log(f"{cle} ← {pr['fichier'].rsplit('/', 1)[-1]}")
+            reponses[cle].append(appeler(modele, fournisseur_de(modele), pr, args.etape))
             if fournisseur_de(modele) == "openrouter":
                 time.sleep(args.pause)
 
@@ -477,8 +504,9 @@ def main() -> int:
         if not relecteurs or not os.environ.get("OPENROUTER_API_KEY"):
             w.log("Relecture impossible : aucun modèle de PREFERES_* disponible ou pas de clé OpenRouter.")
             relecteurs = []
-        for modele, rs in reponses.items():
-            for r, pr in zip(rs, prompts):
+        for cle, rs in reponses.items():
+            modele, jeu = jeux[cle]
+            for r, pr in zip(rs, jeu):
                 if not r["ok"] or not relecteurs:
                     continue
                 groupes = w.build_groups(r["data"]["groups"], pr["articles"], histoires)
@@ -496,23 +524,37 @@ def main() -> int:
 
     ref_res = reponses.get(reference)
     if args.etape == "principal":
+        # décisions de référence par adresse d'article : valables pour toutes les variantes (articles dans un autre ordre)
         if reference == "historique":
-            refs = [decisions_historiques(http, pr["articles"], histoires) for pr in prompts]
-            n_r = sum(isinstance(d, int) for r in refs for d in r.values())
-            n_e = sum(d == ECARTE for r in refs for d in r.values())
+            refs_url = [{pr["articles"][i]["url"]: d for i, d in decisions_historiques(http, pr["articles"], histoires).items()}
+                        for pr in prompts]
+            n_r = sum(isinstance(d, int) for r in refs_url for d in r.values())
+            n_e = sum(d == ECARTE for r in refs_url for d in r.values())
             libelle = (f"décisions enregistrées en production ({n_r} article(s) rattaché(s) à une histoire suivie, "
-                       f"{n_e} écarté(s), {sum(len(r) for r in refs) - n_r - n_e} dans une histoire hors manifeste)")
+                       f"{n_e} écarté(s), {sum(len(r) for r in refs_url) - n_r - n_e} dans une histoire hors manifeste)")
         elif claude:
-            refs = [decisions(r["data"]["groups"], len(pr["articles"]), histoires) if r["ok"] else None
-                    for r, pr in zip(ref_res, prompts)]
+            refs_url = [{pr["articles"][i]["url"]: d for i, d in decisions(r["data"]["groups"], len(pr["articles"]),
+                                                                            histoires).items()} if r["ok"] else None
+                        for r, pr in zip(ref_res, prompts)]
             libelle = f"`{reference}` (appelé en direct)"
         else:
-            refs, libelle = [None] * len(prompts), "aucune"
+            refs_url, libelle = [None] * len(prompts), "aucune"
+
+        def refs_pour(jeu: list[dict]) -> list[dict | None]:
+            return [{i: ru[a["url"]] for i, a in enumerate(pr["articles"]) if a["url"] in ru} if ru is not None else None
+                    for pr, ru in zip(jeu, refs_url)]
+
         nouvelles = [g for rs in reponses.values() for r in rs if r["ok"]
                      for g in r["data"]["groups"] if g["existing_story_id"] == 0 and g["article_ids"]]
         proches = doublons_probables(nouvelles, threads)
-        mesures = [mesurer_principal(m, rs, prompts, refs, histoires, proches) for m, rs in reponses.items()]
+        mesures = [mesurer_principal(cle, rs, jeux[cle][1], refs_pour(jeux[cle][1]), histoires, proches)
+                   for cle, rs in reponses.items()]
         rapport = rapport_principal(mesures, libelle, prompts)
+        if prompts_r and "rangé" in variantes:
+            rapport += (f"\n\nVariante « rangé » : articles rangés en {sum(p['rangé']['n_paquets'] for p in prompts)} "
+                        f"paquets en tout ; manifeste réduit à "
+                        f"{sum(p['rangé']['n_histoires'] for p in prompts) / len(prompts):.0f} histoires en moyenne "
+                        f"(sur {len(threads)}).")
         if args.pieges and acceptes and relecteurs:
             rapport += "\n\n" + rapport_pieges(tester_pieges(acceptes, relecteurs, args.pieges, args.pause))
     else:
