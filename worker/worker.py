@@ -126,8 +126,13 @@ CONTEXTE_MIN = 128_000
 EXPIRATION_MARGE = dt.timedelta(days=7)
 CATALOGUE_TTL = 3600         # catalogue des modèles gardé 1 h en mémoire
 OPENROUTER_TIMEOUT = float(os.environ.get("OPENROUTER_TIMEOUT") or 240)   # secondes par appel
-OPENROUTER_EFFORT = os.environ.get("OPENROUTER_EFFORT") or ""   # effort de raisonnement (low, medium…), non envoyé si vide
-MAX_TOKENS_OPENROUTER = {"principal": 32000, "tri": 8000}       # marge pour les modèles qui raisonnent avant de répondre
+# Les modèles gratuits raisonnent souvent avant de répondre, et ce raisonnement compte dans max_tokens : au premier
+# essai (01/12/2026), certains ont épuisé 8 000 tokens sur le tri, dont la réponse n'est qu'une liste de numéros.
+# D'où une large marge (plafonnée au maximum de sortie des modèles appelés) et, pour le tri, un raisonnement court.
+# Effort de raisonnement (low, medium, high…) : envoyé seulement si tous les modèles appelés l'acceptent ; vide = rien.
+OPENROUTER_EFFORT = {"principal": os.environ.get("OPENROUTER_EFFORT") or "",
+                     "tri": os.environ.get("OPENROUTER_EFFORT_TRI") or "low"}
+MAX_TOKENS_OPENROUTER = {"principal": 64000, "tri": 32000}
 MODELES_OPENROUTER: dict[str, list[str]] = {"principal": [], "tri": []}   # rempli par preparer_openrouter()
 
 
@@ -708,6 +713,24 @@ def _attente(retry_after: str | None, defaut: float) -> float:
         return defaut
 
 
+def parametres_sortie(purpose: str, modeles: list[str]) -> dict:
+    """max_tokens et, s'il y a lieu, effort de raisonnement d'un appel OpenRouter.
+    max_tokens : MAX_TOKENS_OPENROUTER, plafonné au maximum de sortie du modèle le plus limité de la liste.
+    reasoning : seulement si tous les modèles de la liste acceptent le paramètre (avec require_parameters, un
+    modèle qui ne l'accepterait pas serait écarté de la requête). Catalogue indisponible : ni plafond ni effort."""
+    try:
+        catalogue = {m["id"]: m for m in catalogue_openrouter()}
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        catalogue = {}
+    fiches = [catalogue.get(m) for m in modeles]
+    plafonds = [(f.get("top_provider") or {}).get("max_completion_tokens") for f in fiches if f]
+    out = {"max_tokens": min([MAX_TOKENS_OPENROUTER.get(purpose, 16000)] + [p for p in plafonds if p])}
+    effort = OPENROUTER_EFFORT.get(purpose)
+    if effort and all(f and "reasoning" in (f.get("supported_parameters") or []) for f in fiches):
+        out["reasoning"] = {"effort": effort}
+    return out
+
+
 def _requete_openrouter(system: str, texte: str, schema: dict, purpose: str,
                         modeles: list[str]) -> tuple[dict, dict]:
     """Un appel à OpenRouter, qui passe de lui-même au modèle suivant de `modeles` en cas d'erreur.
@@ -718,10 +741,8 @@ def _requete_openrouter(system: str, texte: str, schema: dict, purpose: str,
         "response_format": {"type": "json_schema",
                             "json_schema": {"name": f"zimb_news_{purpose}", "strict": True, "schema": schema}},
         "provider": {"require_parameters": True},   # seulement les fournisseurs qui appliquent le schéma
-        "max_tokens": MAX_TOKENS_OPENROUTER.get(purpose, 16000),
+        **parametres_sortie(purpose, modeles),
     }
-    if OPENROUTER_EFFORT:
-        body["reasoning"] = {"effort": OPENROUTER_EFFORT}
     headers = {"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"}
     debut = time.monotonic()
     for essai in range(3):
