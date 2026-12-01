@@ -15,12 +15,15 @@ Toutes les 15 min (GitHub Actions) :
 
 Variables d'environnement :
   SUPABASE_URL, SUPABASE_SECRET_KEY   (obligatoires)
-  ANTHROPIC_API_KEY                   (obligatoire sauf DRY_RUN=1)
+  LLM_PROVIDER   anthropic (défaut) | openrouter (modèles gratuits, voir « Fournisseur LLM » plus bas)
+  ANTHROPIC_API_KEY                   (obligatoire en mode anthropic, sauf DRY_RUN=1)
+  OPENROUTER_API_KEY                  (obligatoire en mode openrouter, sauf DRY_RUN=1)
+  PREFERES_PRINCIPAL, PREFERES_TRI    (mode openrouter : modèles gratuits acceptés, par ordre de préférence, CSV)
   HF_TOKEN                            (facultatif, évite les limites de débit Hugging Face)
   CLAUDE_MODEL   (défaut claude-opus-5-5)   CLAUDE_EFFORT (défaut medium)
   WINDOW_MINUTES (défaut 15)                ACTIVE_HOURS (défaut 6 : histoires proposées au rattachement)
   MANIFESTE_HEURES (défaut 6 : durée de vie d'un manifeste avant reconstruction)
-  DRY_RUN=1 : lit GDELT et les histoires actives, affiche le prompt, n'appelle pas Claude et n'écrit rien
+  DRY_RUN=1 : lit GDELT et les histoires actives, affiche le prompt, n'appelle pas le modèle et n'écrit rien
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 from urllib.parse import urlparse
@@ -89,6 +93,42 @@ CATEGORIES = ["politique", "international", "économie", "société", "faits div
               "sport", "culture", "sciences et tech", "santé", "environnement", "autre"]
 MAX_TAGS = 3
 KNOWN_TAGS = 80   # sujets de la semaine rappelés à Claude pour qu'il les réutilise à l'identique
+
+
+def liste_csv(nom: str, defaut: list[str]) -> list[str]:
+    """Liste lue dans une variable d'environnement (valeurs séparées par des virgules), sinon la liste par défaut."""
+    valeurs = [v.strip() for v in (os.environ.get(nom) or "").split(",") if v.strip()]
+    return valeurs or list(defaut)
+
+
+# Fournisseur LLM (tri et appel principal) :
+# - anthropic (défaut) : Claude par l'API Anthropic, avec cache de prompt et repli serveur ;
+# - openrouter : modèles gratuits (:free) d'OpenRouter, API compatible OpenAI, sans cache de prompt.
+#   On ne prend que des modèles des listes de préférence ci-dessous encore gratuits et compatibles (sortie
+#   structurée, contexte d'au moins 128 000 tokens, pas d'expiration dans les 7 jours) ; aucun → échec du job.
+#   Les listes par défaut viennent du catalogue d'OpenRouter au 01/12/2026 : les comparer avec
+#   tools/compare_models.py et les régler par les variables PREFERES_PRINCIPAL / PREFERES_TRI.
+FOURNISSEURS = ("anthropic", "openrouter")
+LLM_PROVIDER = (os.environ.get("LLM_PROVIDER") or "anthropic").strip().lower()
+OPENROUTER_API = "https://openrouter.ai/api/v1"
+PREFERES_PRINCIPAL = liste_csv("PREFERES_PRINCIPAL", [
+    "baidu/ernie-5.5-flash-preview:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "particle-ai/particle-1:free",
+])
+PREFERES_TRI = liste_csv("PREFERES_TRI", [
+    "nvidia/nemotron-3.5-super-vl:free",
+    "baidu/ernie-5.5-flash-preview:free",
+    "particle-ai/particle-1:free",
+])
+MODELES_PAR_APPEL = 3        # paramètre `models` : OpenRouter passe de lui-même au suivant en cas d'erreur
+CONTEXTE_MIN = 128_000
+EXPIRATION_MARGE = dt.timedelta(days=7)
+CATALOGUE_TTL = 3600         # catalogue des modèles gardé 1 h en mémoire
+OPENROUTER_TIMEOUT = float(os.environ.get("OPENROUTER_TIMEOUT") or 240)   # secondes par appel
+OPENROUTER_EFFORT = os.environ.get("OPENROUTER_EFFORT") or ""   # effort de raisonnement (low, medium…), non envoyé si vide
+MAX_TOKENS_OPENROUTER = {"principal": 32000, "tri": 8000}       # marge pour les modèles qui raisonnent avant de répondre
+MODELES_OPENROUTER: dict[str, list[str]] = {"principal": [], "tri": []}   # rempli par preparer_openrouter()
 
 
 def log(*args):
@@ -522,23 +562,88 @@ def prompt_blocks(manifeste: str, journal: list[str], articles: str, cache: bool
     return blocks + [{"type": "text", "text": articles}]
 
 
-def ask_claude(content: list[dict]) -> tuple[list[dict], dict]:
+# --------------------------------------------------------------------------- Fournisseur LLM
+
+class ReponseLLMInvalide(RuntimeError):
+    """Réponse inutilisable : refus, réponse tronquée, JSON invalide ou incohérent.
+    `usage` : consommation de l'appel, comptée même si la réponse est rejetée."""
+
+    def __init__(self, message: str, usage: dict | None = None):
+        super().__init__(message)
+        self.usage = usage or {}
+
+
+def usage_vide(modele: str) -> dict:
+    return {"model": modele, "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
+
+
+def nom_modele(purpose: str) -> str:
+    """Modèle annoncé dans les journaux et les relevés d'échec. En mode openrouter : le premier modèle retenu
+    (celui qui a réellement répondu est noté dans l'usage d'un appel réussi)."""
+    if LLM_PROVIDER == "openrouter":
+        return (MODELES_OPENROUTER.get(purpose) or ["openrouter"])[0]
+    return MODEL if purpose == "principal" else TRI_MODEL
+
+
+def modele_manifeste() -> str:
+    """Modèle noté avec le manifeste. Le cache de prompt d'Anthropic est propre à chaque modèle : changer de modèle
+    Claude impose un manifeste neuf. En mode openrouter, pas de cache : un repli de modèle n'en impose pas."""
+    return MODEL if LLM_PROVIDER == "anthropic" else "openrouter"
+
+
+def ask_llm(system: str, content: str | list[dict], schema: dict, purpose: str, *,
+            fournisseur: str | None = None, modeles: str | list[str] | None = None,
+            valider=None) -> tuple[dict, dict]:
+    """Appel à sortie JSON structurée (`schema`), quel que soit le fournisseur.
+    purpose : "principal" (regroupement en histoires) ou "tri" (premier tri).
+    content : texte, ou blocs de texte Anthropic ; leurs cache_control ne servent qu'en mode anthropic,
+              en mode openrouter les blocs sont concaténés.
+    fournisseur, modeles : par défaut ceux de la configuration (LLM_PROVIDER ; CLAUDE_MODEL / TRI_MODEL, ou
+              les modèles OpenRouter retenus par preparer_openrouter()).
+    valider : contrôle de cohérence de la réponse, en mode openrouter seulement (en mode anthropic, le
+              comportement historique est inchangé) ; lève ValueError si la réponse est fausse.
+    Retourne (objet JSON, usage) ; usage : model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens.
+    Réponse inutilisable → ReponseLLMInvalide (qui porte l'usage)."""
+    fournisseur = fournisseur or LLM_PROVIDER
+    if fournisseur == "anthropic":
+        modele = modeles or (MODEL if purpose == "principal" else TRI_MODEL)
+        return _appel_anthropic(system, content, schema, purpose, modele)
+    if fournisseur == "openrouter":
+        liste = [modeles] if isinstance(modeles, str) else list(modeles or MODELES_OPENROUTER.get(purpose) or [])
+        if not liste:
+            raise RuntimeError(f"aucun modèle OpenRouter retenu pour l'appel {purpose}")
+        texte = content if isinstance(content, str) else "\n\n".join(b["text"] for b in content)
+        return _appel_openrouter(system, texte, schema, purpose, liste, valider)
+    raise ValueError(f"LLM_PROVIDER inconnu : {fournisseur}")
+
+
+def _appel_anthropic(system: str, content, schema: dict, purpose: str, modele: str) -> tuple[dict, dict]:
+    """Appels Claude tels qu'avant l'adaptateur : tri sans repli, appel principal avec repli serveur."""
     client = anthropic.Anthropic()
-    params = dict(
-        model=MODEL,
-        max_tokens=16000,
-        system=[{"type": "text", "text": SYSTEM}],
-        messages=[{"role": "user", "content": content}],
-        output_config={"effort": EFFORT, "format": {"type": "json_schema", "schema": SCHEMA}},
-    )
-    try:
-        # Repli automatique sur un autre modèle si le modèle principal refuse la requête
-        resp = client.beta.messages.create(
-            **params, betas=["server-side-fallback-2026-07-01"], fallbacks="default"
+    if purpose == "tri":
+        resp = client.messages.create(
+            model=modele,
+            max_tokens=8000,
+            system=system,
+            messages=[{"role": "user", "content": content}],
+            output_config={"effort": "low", "format": {"type": "json_schema", "schema": schema}},
         )
-    except anthropic.BadRequestError as e:
-        log(f"Repli serveur non accepté pour {MODEL} ({e.message}) : appel standard.")
-        resp = client.messages.create(**params)
+    else:
+        params = dict(
+            model=modele,
+            max_tokens=16000,
+            system=[{"type": "text", "text": system}],
+            messages=[{"role": "user", "content": content}],
+            output_config={"effort": EFFORT, "format": {"type": "json_schema", "schema": schema}},
+        )
+        try:
+            # Repli automatique sur un autre modèle si le modèle principal refuse la requête
+            resp = client.beta.messages.create(
+                **params, betas=["server-side-fallback-2026-07-01"], fallbacks="default"
+            )
+        except anthropic.BadRequestError as e:
+            log(f"Repli serveur non accepté pour {modele} ({e.message}) : appel standard.")
+            resp = client.messages.create(**params)
 
     u = resp.usage
     # input_tokens : tokens au plein tarif ; le reste du prompt est lu dans le cache ou y est écrit
@@ -546,11 +651,288 @@ def ask_claude(content: list[dict]) -> tuple[list[dict], dict]:
              "cache_read_tokens": getattr(u, "cache_read_input_tokens", None) or 0,
              "cache_write_tokens": getattr(u, "cache_creation_input_tokens", None) or 0}
     if resp.stop_reason == "refusal":
-        raise RuntimeError("Claude a refusé la requête")
+        raise ReponseLLMInvalide("Claude a refusé la requête", usage)
     if resp.stop_reason == "max_tokens":
-        raise RuntimeError("Réponse tronquée (max_tokens atteint)")
+        raise ReponseLLMInvalide("Réponse tronquée (max_tokens atteint)", usage)
     text = next(b.text for b in resp.content if b.type == "text")
-    return json.loads(text)["groups"], usage
+    return json.loads(text), usage
+
+
+def _meme_modele(a: str, b: str) -> bool:
+    """OpenRouter peut renvoyer l'identifiant sans « :free » ou avec une date : on compare les racines."""
+    a, b = a.split(":")[0], b.split(":")[0]
+    return a == b or a.startswith(b) or b.startswith(a)
+
+
+def _cumuler(total: dict, usage: dict) -> None:
+    total["model"] = usage.get("model") or total["model"]
+    for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
+        total[k] += usage.get(k) or 0
+
+
+def _appel_openrouter(system: str, texte: str, schema: dict, purpose: str, modeles: list[str],
+                      valider=None) -> tuple[dict, dict]:
+    """Deux essais au plus. Si la réponse est inutilisable (refus, réponse tronquée, JSON invalide, non conforme
+    au schéma ou incohérent), le second essai part sans le modèle fautif. Les erreurs d'API, elles, ont déjà
+    profité des replis d'OpenRouter (paramètre `models`) : elles ne sont pas réessayées."""
+    total = usage_vide(modeles[0])
+    restants = list(modeles)
+    for essai in (1, 2):
+        try:
+            data, usage = _requete_openrouter(system, texte, schema, purpose, restants[:MODELES_PAR_APPEL])
+            if valider:
+                try:
+                    valider(data)
+                except ValueError as e:
+                    raise ReponseLLMInvalide(f"réponse incohérente de {usage['model']} : {e}", usage) from e
+        except ReponseLLMInvalide as e:
+            _cumuler(total, e.usage)
+            fautif = e.usage.get("model") or restants[0]
+            suivants = [m for m in restants if not _meme_modele(m, fautif)]
+            if len(suivants) == len(restants):
+                suivants = restants[1:]
+            if essai == 2 or not suivants:
+                raise ReponseLLMInvalide(str(e), total) from e
+            log(f"  ! {purpose} : {e} — nouvel essai avec {suivants[0]}")
+            restants = suivants
+            continue
+        _cumuler(total, usage)
+        return data, total
+    raise AssertionError("inaccessible")
+
+
+def _attente(retry_after: str | None, defaut: float) -> float:
+    try:
+        return min(max(float(retry_after), 1.0), 60.0)
+    except (TypeError, ValueError):
+        return defaut
+
+
+def _requete_openrouter(system: str, texte: str, schema: dict, purpose: str,
+                        modeles: list[str]) -> tuple[dict, dict]:
+    """Un appel à OpenRouter, qui passe de lui-même au modèle suivant de `modeles` en cas d'erreur.
+    Débit dépassé ou fournisseur indisponible (429, 502, 503) : deux nouveaux essais, après Retry-After."""
+    body = {
+        "models": modeles,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": texte}],
+        "response_format": {"type": "json_schema",
+                            "json_schema": {"name": f"zimb_news_{purpose}", "strict": True, "schema": schema}},
+        "provider": {"require_parameters": True},   # seulement les fournisseurs qui appliquent le schéma
+        "max_tokens": MAX_TOKENS_OPENROUTER.get(purpose, 16000),
+    }
+    if OPENROUTER_EFFORT:
+        body["reasoning"] = {"effort": OPENROUTER_EFFORT}
+    headers = {"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"}
+    debut = time.monotonic()
+    for essai in range(3):
+        try:
+            r = httpx.post(f"{OPENROUTER_API}/chat/completions", json=body, headers=headers,
+                           timeout=httpx.Timeout(OPENROUTER_TIMEOUT, connect=30))
+        except httpx.ConnectError as e:
+            if essai == 2:
+                raise RuntimeError(f"OpenRouter injoignable : {e}") from e
+            time.sleep(5)
+            continue
+        if r.status_code in (429, 502, 503) and essai < 2:
+            attente = _attente(r.headers.get("retry-after"), 15.0 * (essai + 1))
+            log(f"  OpenRouter {r.status_code} ({purpose}) : nouvel essai dans {attente:.0f} s")
+            time.sleep(attente)
+            continue
+        break
+    duree = time.monotonic() - debut
+
+    try:
+        corps = r.json()
+    except ValueError:
+        corps = {}
+    corps = corps if isinstance(corps, dict) else {}
+    erreur = corps.get("error")
+    if r.status_code >= 400 or (erreur and not corps.get("choices")):
+        detail = erreur.get("message") if isinstance(erreur, dict) else None
+        raise RuntimeError(f"OpenRouter {r.status_code} : {detail or r.text[:300]}")
+
+    u = corps.get("usage") or {}
+    modele = corps.get("model") or modeles[0]
+    usage = {"model": modele, "input_tokens": int(u.get("prompt_tokens") or 0),
+             "output_tokens": int(u.get("completion_tokens") or 0), "cache_read_tokens": 0, "cache_write_tokens": 0}
+    log(f"  {purpose} : réponse de {modele} en {duree:.0f} s "
+        f"({usage['input_tokens']} tokens en entrée, {usage['output_tokens']} en sortie)")
+    choix = (corps.get("choices") or [{}])[0]
+    if choix.get("error"):   # erreur du fournisseur pendant la génération, malgré le code 200
+        e = choix["error"]
+        raise ReponseLLMInvalide(f"erreur de {modele} pendant la génération : "
+                                 f"{e.get('message') if isinstance(e, dict) else e}", usage)
+    message = choix.get("message") or {}
+    fin = choix.get("finish_reason")
+    if message.get("refusal") or fin == "content_filter":
+        raise ReponseLLMInvalide(f"{modele} a refusé la requête", usage)
+    if fin == "length":
+        raise ReponseLLMInvalide(f"Réponse tronquée (max_tokens atteint) par {modele}", usage)
+    data = lire_json(message.get("content"))
+    if data is None:
+        raise ReponseLLMInvalide(f"JSON invalide renvoyé par {modele}", usage)
+    ecarts = ecarts_schema(data, schema)
+    if ecarts:
+        raise ReponseLLMInvalide(f"réponse de {modele} non conforme au schéma : {' ; '.join(ecarts[:5])}", usage)
+    return data, usage
+
+
+def lire_json(contenu) -> dict | None:
+    """Objet JSON d'une réponse ; accepte un bloc de code Markdown ou un court texte autour (certains modèles
+    en ajoutent malgré la sortie structurée). None si aucun objet JSON n'est lisible."""
+    if isinstance(contenu, list):   # contenu en plusieurs parties
+        contenu = "".join(p.get("text", "") for p in contenu if isinstance(p, dict))
+    if not isinstance(contenu, str):
+        return None
+    s = contenu.strip()
+    m = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", s, re.S)
+    if m:
+        s = m.group(1)
+    for candidat in (s, s[s.find("{"):s.rfind("}") + 1]):
+        try:
+            data = json.loads(candidat)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def ecarts_schema(valeur, schema: dict, chemin: str = "$") -> list[str]:
+    """Écarts d'une valeur au schéma JSON (types object, array, string, integer et enum, les seuls employés ici).
+    Certains fournisseurs ne prennent le schéma que comme une indication : on le vérifie nous-mêmes."""
+    t = schema.get("type")
+    if t == "object":
+        if not isinstance(valeur, dict):
+            return [f"{chemin} : objet attendu"]
+        props = schema.get("properties", {})
+        ecarts = [f"{chemin}.{k} : manquant" for k in schema.get("required", []) if k not in valeur]
+        if schema.get("additionalProperties") is False:
+            ecarts += [f"{chemin}.{k} : champ inattendu" for k in valeur if k not in props]
+        for k, sous in props.items():
+            if k in valeur:
+                ecarts += ecarts_schema(valeur[k], sous, f"{chemin}.{k}")
+        return ecarts
+    if t == "array":
+        if not isinstance(valeur, list):
+            return [f"{chemin} : liste attendue"]
+        return [e for i, v in enumerate(valeur) for e in ecarts_schema(v, schema.get("items", {}), f"{chemin}[{i}]")]
+    if t == "integer" and (not isinstance(valeur, int) or isinstance(valeur, bool)):
+        return [f"{chemin} : entier attendu"]
+    if t == "string" and not isinstance(valeur, str):
+        return [f"{chemin} : texte attendu"]
+    if "enum" in schema and valeur not in schema["enum"]:
+        return [f"{chemin} : valeur hors liste ({str(valeur)[:40]})"]
+    return []
+
+
+def verifier_groupes(data: dict, n_articles: int, histoires: set[int]) -> None:
+    """Cohérence de la réponse principale : chaque identifiant d'article parmi ceux envoyés, existing_story_id
+    égal à 0 ou à une histoire connue. Lève ValueError : une réponse fausse n'est jamais publiée."""
+    erreurs = []
+    for k, g in enumerate(data["groups"]):
+        hors = [i for i in g["article_ids"] if not 0 <= i < n_articles]
+        if hors:
+            erreurs.append(f"groupe {k} : article(s) inexistant(s) {hors[:5]}")
+        if g["existing_story_id"] != 0 and g["existing_story_id"] not in histoires:
+            erreurs.append(f"groupe {k} : histoire #{g['existing_story_id']} inconnue")
+    if erreurs:
+        raise ValueError(" ; ".join(erreurs[:6]) + (f" (+{len(erreurs) - 6} autres)" if len(erreurs) > 6 else ""))
+
+
+def verifier_tri(data: dict, n_articles: int) -> None:
+    """Cohérence du tri : identifiants parmi les articles envoyés (sinon rien n'est écarté)."""
+    hors = [i for i in data["ecarter"] if not 0 <= i < n_articles]
+    if hors:
+        raise ValueError(f"article(s) inexistant(s) {hors[:5]}")
+
+
+# Sélection des modèles gratuits d'OpenRouter
+
+_catalogue: dict = {"le": 0.0, "modeles": []}
+
+
+def catalogue_openrouter() -> list[dict]:
+    """Catalogue public des modèles d'OpenRouter (sans clé), gardé CATALOGUE_TTL secondes en mémoire."""
+    if not _catalogue["modeles"] or time.monotonic() - _catalogue["le"] > CATALOGUE_TTL:
+        r = httpx.get(f"{OPENROUTER_API}/models", timeout=30)
+        r.raise_for_status()
+        _catalogue.update(le=time.monotonic(), modeles=r.json()["data"])
+    return _catalogue["modeles"]
+
+
+def _prix(v) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return -1.0   # prix absent ou illisible : pas considéré comme gratuit
+
+
+def raison_inutilisable(fiche: dict | None, maintenant: dt.datetime,
+                        marge: dt.timedelta = EXPIRATION_MARGE) -> str | None:
+    """None si le modèle convient (variante :free gratuite, sortie structurée, contexte d'au moins CONTEXTE_MIN
+    tokens, pas d'expiration avant maintenant + marge), sinon la raison."""
+    if fiche is None:
+        return "absent du catalogue OpenRouter"
+    if not fiche["id"].endswith(":free"):
+        return "pas une variante :free"
+    prix = fiche.get("pricing") or {}
+    if any(_prix(prix.get(k)) != 0 for k in ("prompt", "completion")):
+        return f"plus gratuit (entrée {prix.get('prompt')} $, sortie {prix.get('completion')} $ par token)"
+    if "structured_outputs" not in (fiche.get("supported_parameters") or []):
+        return "sans sortie structurée (structured_outputs)"
+    if (fiche.get("context_length") or 0) < CONTEXTE_MIN:
+        return f"contexte trop court ({fiche.get('context_length')} tokens)"
+    fin = fiche.get("expiration_date")
+    if fin:
+        try:
+            quand = dt.datetime.fromisoformat(str(fin).replace("Z", "+00:00"))
+        except ValueError:
+            return f"date d'expiration illisible ({fin})"
+        if quand.tzinfo is None:
+            quand = quand.replace(tzinfo=dt.timezone.utc)
+        if quand < maintenant + marge:
+            return f"expire le {quand:%d/%m/%Y}"
+    return None
+
+
+def modeles_gratuits(marge: dt.timedelta = EXPIRATION_MARGE) -> dict[str, dict]:
+    """Modèles gratuits utilisables : {identifiant : fiche du catalogue}."""
+    maintenant = dt.datetime.now(dt.timezone.utc)
+    return {m["id"]: m for m in catalogue_openrouter() if raison_inutilisable(m, maintenant, marge) is None}
+
+
+def etat_preferes(preferes: list[str], marge: dt.timedelta = EXPIRATION_MARGE) -> dict[str, str | None]:
+    """Pour chaque modèle préféré : None s'il est utilisable, sinon la raison."""
+    fiches = {m["id"]: m for m in catalogue_openrouter()}
+    maintenant = dt.datetime.now(dt.timezone.utc)
+    return {p: raison_inutilisable(fiches.get(p), maintenant, marge) for p in preferes}
+
+
+def preparer_openrouter() -> None:
+    """Retient les modèles du passage : ceux des listes de préférence encore utilisables, dans l'ordre.
+    Aucun modèle principal → RuntimeError (le job échoue franchement). Aucun modèle de tri → le tri passe par
+    les modèles principaux."""
+    etats = etat_preferes(list(dict.fromkeys(PREFERES_PRINCIPAL + PREFERES_TRI)))
+    for m, raison in etats.items():
+        if raison:
+            log(f"  ! modèle écarté {m} : {raison}")
+    principal = [m for m in PREFERES_PRINCIPAL if etats[m] is None]
+    tri = [m for m in PREFERES_TRI if etats[m] is None]
+    if not principal:
+        raise RuntimeError("aucun modèle de PREFERES_PRINCIPAL n'est disponible gratuitement : en choisir d'autres "
+                           "(tools/compare_models.py) ou repasser LLM_PROVIDER=anthropic")
+    if not tri and TRI_MODEL != "aucun":
+        log("  ! aucun modèle de PREFERES_TRI disponible : le tri passe par les modèles principaux")
+    MODELES_OPENROUTER.update(principal=principal, tri=tri or principal)
+    log(f"OpenRouter : appel principal {' > '.join(principal[:MODELES_PAR_APPEL])}"
+        + ("" if TRI_MODEL == "aucun" else f" ; tri {' > '.join(MODELES_OPENROUTER['tri'][:MODELES_PAR_APPEL])}"))
+
+
+def ask_claude(content: list[dict], valider=None) -> tuple[list[dict], dict]:
+    """Appel principal (Claude ou, en mode openrouter, modèles gratuits) : groupes d'articles."""
+    data, usage = ask_llm(SYSTEM, content, SCHEMA, "principal", valider=valider)
+    return data["groups"], usage
 
 
 SYSTEM_TRI = """Tu fais le premier tri des articles pour un site qui suit les histoires dont la presse francophone parle le plus en ce moment. Un second modèle, plus coûteux, regroupera ensuite en histoires les articles que tu n'écartes pas : écarter un article d'actualité est bien plus grave que d'en laisser passer un sans intérêt.
@@ -574,31 +956,31 @@ SCHEMA_TRI = {
 }
 
 
+def prompt_tri(articles: list[dict], threads: list[dict]) -> str:
+    suivies = "\n".join(f"- {t['title']}" for t in sorted(threads, key=lambda t: t["id"])) or "(aucune)"
+    return f"HISTOIRES DÉJÀ SUIVIES :\n{suivies}\n\n{articles_texte(articles)}"
+
+
 def trier(articles: list[dict], threads: list[dict]) -> tuple[set[int], dict]:
-    """Premier tri par Haiku : indices (dans `articles`) à écarter, et consommation.
-    En cas d'échec, rien n'est écarté (tout part au modèle principal)."""
+    """Premier tri (Haiku, ou modèle gratuit en mode openrouter) : indices (dans `articles`) à écarter, et
+    consommation. En cas d'échec, rien n'est écarté (tout part au modèle principal)."""
     vide = {"tri_input_tokens": 0, "tri_output_tokens": 0}
     if TRI_MODEL == "aucun" or not articles:
         return set(), vide
-    suivies = "\n".join(f"- {t['title']}" for t in sorted(threads, key=lambda t: t["id"])) or "(aucune)"
-    prompt = f"HISTOIRES DÉJÀ SUIVIES :\n{suivies}\n\n{articles_texte(articles)}"
+
+    def tri_usage(u: dict) -> dict:
+        return {"tri_input_tokens": u.get("input_tokens") or 0, "tri_output_tokens": u.get("output_tokens") or 0}
+
     try:
-        resp = anthropic.Anthropic().messages.create(
-            model=TRI_MODEL,
-            max_tokens=8000,
-            system=SYSTEM_TRI,
-            messages=[{"role": "user", "content": prompt}],
-            output_config={"effort": "low", "format": {"type": "json_schema", "schema": SCHEMA_TRI}},
-        )
-        usage = {"tri_input_tokens": resp.usage.input_tokens, "tri_output_tokens": resp.usage.output_tokens}
-        if resp.stop_reason in ("refusal", "max_tokens"):
-            log(f"Tri {TRI_MODEL} sans résultat ({resp.stop_reason}) : rien d'écarté.")
-            return set(), usage
-        text = next(b.text for b in resp.content if b.type == "text")
-        ecarter = {i for i in json.loads(text)["ecarter"] if isinstance(i, int) and 0 <= i < len(articles)}
-        return ecarter, usage
-    except Exception as e:   # le tri n'est qu'une économie : en cas d'erreur, Sonnet voit tout
-        log(f"Tri {TRI_MODEL} indisponible ({str(e)[:300]}) : rien d'écarté.")
+        data, usage = ask_llm(SYSTEM_TRI, prompt_tri(articles, threads), SCHEMA_TRI, "tri",
+                              valider=lambda d: verifier_tri(d, len(articles)))
+        ecarter = {i for i in data["ecarter"] if isinstance(i, int) and 0 <= i < len(articles)}
+        return ecarter, tri_usage(usage)
+    except ReponseLLMInvalide as e:   # refus, réponse tronquée ou inexploitable : consommation tout de même relevée
+        log(f"Tri {nom_modele('tri')} sans résultat ({str(e)[:300]}) : rien d'écarté.")
+        return set(), tri_usage(e.usage)
+    except Exception as e:   # le tri n'est qu'une économie : en cas d'erreur, le modèle principal voit tout
+        log(f"Tri {nom_modele('tri')} indisponible ({str(e)[:300]}) : rien d'écarté.")
         return set(), vide
 
 
@@ -771,8 +1153,8 @@ def preparer_manifeste(http: httpx.Client, threads: list[dict], now: dt.datetime
     raison = None
     if m is None:
         raison = "premier manifeste"
-    elif m.get("modele") != MODEL:
-        raison = f"modèle changé ({m.get('modele')} → {MODEL})"
+    elif m.get("modele") != modele_manifeste():
+        raison = f"modèle changé ({m.get('modele')} → {modele_manifeste()})"
     elif now - parse_ts(m["cree_le"]) > dt.timedelta(hours=MANIFESTE_HEURES):
         raison = f"manifeste de plus de {MANIFESTE_HEURES:g} h"
     elif now - parse_ts(m["utilise_le"]) > dt.timedelta(minutes=CACHE_MINUTES):
@@ -806,11 +1188,22 @@ def preparer_manifeste(http: httpx.Client, threads: list[dict], now: dt.datetime
 
 def main() -> int:
     started = dt.datetime.now(dt.timezone.utc)
-    required = ["SUPABASE_URL", "SUPABASE_SECRET_KEY"] + ([] if DRY_RUN else ["ANTHROPIC_API_KEY"])
+    if LLM_PROVIDER not in FOURNISSEURS:
+        log(f"::error::LLM_PROVIDER inconnu : {LLM_PROVIDER!r} (valeurs possibles : {', '.join(FOURNISSEURS)})")
+        return 1
+    cle = "ANTHROPIC_API_KEY" if LLM_PROVIDER == "anthropic" else "OPENROUTER_API_KEY"
+    required = ["SUPABASE_URL", "SUPABASE_SECRET_KEY"] + ([] if DRY_RUN else [cle])
     missing = [k for k in required if not os.environ.get(k)]
     if missing:
         log(f"Configuration incomplète, exécution ignorée. Manquant : {', '.join(missing)}")
         return 0
+    if LLM_PROVIDER == "openrouter":
+        # Modèles gratuits encore disponibles parmi les préférés ; aucun → échec franc, rien n'est lu ni écrit
+        try:
+            preparer_openrouter()
+        except (RuntimeError, httpx.HTTPError) as e:
+            log(f"::error::OpenRouter : {e}")
+            return 1
     http = httpx.Client(timeout=60)
 
     files = list_recent_files(http, started)
@@ -882,7 +1275,7 @@ def main() -> int:
     tri_ecartes = {candidats[i] for i in tri_ecartes}
     if candidats and TRI_MODEL != "aucun" and not DRY_RUN:
         exemples = " | ".join(f"{articles[k]['domain']} : {articles[k]['title_guess'][:60]}" for k in sorted(tri_ecartes)[:12])
-        log(f"Tri {TRI_MODEL} : {len(tri_ecartes)}/{len(candidats)} écarté(s), "
+        log(f"Tri {nom_modele('tri')} : {len(tri_ecartes)}/{len(candidats)} écarté(s), "
             f"{tri_usage['tri_input_tokens']} tokens en entrée, {tri_usage['tri_output_tokens']} en sortie"
             + (f" — {exemples}" if exemples else ""))
     routing["to_claude"] = [k for k in routing["to_claude"] if k not in tri_ecartes]
@@ -919,19 +1312,21 @@ def main() -> int:
             log(f"DRY_RUN : prompt de {len(apercu):,} caractères. Aperçu :\n{apercu[:2500]}\n…\n{apercu[-1500:]}")
         return 0
 
-    usage = {"model": MODEL, "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    usage = usage_vide(nom_modele("principal"))
+    known_ids = {t["id"] for t in threads} | ({int(k) for k in manif["etat"]} if manif else set())
     raw = []
     if prompt_articles:
         try:
-            raw, usage = ask_claude(content)
+            # en mode openrouter, une réponse incohérente (article ou histoire inconnus) est refusée, jamais publiée
+            raw, usage = ask_claude(content, valider=lambda d: verifier_groupes(d, len(prompt_articles), known_ids))
         except Exception as e:  # trace de l'échec en base (sans marquer les articles comme vus), puis échec du job
             rpc(http, "ingest_run_v2", {"payload": {**base, "seen_urls": [], "status": "error",
-                                                    "error": str(e)[:1000], "model": MODEL, "groups": []}})
+                                                    "error": str(e)[:1000], "model": nom_modele("principal"),
+                                                    "groups": []}})
             raise
     else:
         log("Tous les articles ont été rattachés sans Claude : aucun appel.")
 
-    known_ids = {t["id"] for t in threads} | ({int(k) for k in manif["etat"]} if manif else set())
     ignored: set[int] = set()
     groups = build_groups(raw, prompt_articles, known_ids, ignored)
     groups = merge_auto(groups, routing["auto"], articles, threads, routing["reprises"])
@@ -969,7 +1364,8 @@ def main() -> int:
             "car_journal": sum(len(j) for j in manif["journal"]) if manif else 0,
             "car_ajout": len(manif["ajout"]) if manif else 0,
             "car_articles": len(texte_articles) if manif else 0,
-            "nouveau_manifeste": bool(manif and manif["id"] is None), "cache": bool(manif and manif["cache"]),
+            "nouveau_manifeste": bool(manif and manif["id"] is None),
+            "cache": bool(manif and manif["cache"]) and LLM_PROVIDER == "anthropic",
             "gardes": sum(1 for g in groups for m in g["members"] if not m["mirror"]),
         },
         "empreintes": [{"u": m["url"], "e": m["_fp"], "s": m["_slug"], "d": m["domain"], "a": flag}
@@ -978,7 +1374,7 @@ def main() -> int:
     }
     if manif and manif["persister"]:
         apres["manifeste"] = {
-            "id": manif["id"], "modele": MODEL, "texte": manif["texte"] if manif["id"] is None else None,
+            "id": manif["id"], "modele": modele_manifeste(), "texte": manif["texte"] if manif["id"] is None else None,
             "etat": manif["etat"],
             "ajout": {"le": started.isoformat(timespec="seconds"), "texte": manif["ajout"]} if manif["ajout"] else None,
         }

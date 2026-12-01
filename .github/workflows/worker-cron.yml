@@ -25,7 +25,8 @@ jobs:
     # interrupteur : variable WORKER_ACTIF du dépôt (évite deux relevés en parallèle pendant une migration)
     if: vars.WORKER_ACTIF == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # 15 min : en mode openrouter, les modèles gratuits répondent parfois en plusieurs minutes
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -49,6 +50,13 @@ jobs:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Fournisseur LLM : anthropic (défaut) ou openrouter (modèles gratuits), voir le README
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          PREFERES_PRINCIPAL: ${{ vars.PREFERES_PRINCIPAL }}
+          PREFERES_TRI: ${{ vars.PREFERES_TRI }}
+          OPENROUTER_TIMEOUT: ${{ vars.OPENROUTER_TIMEOUT }}
+          OPENROUTER_EFFORT: ${{ vars.OPENROUTER_EFFORT }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
           CLAUDE_EFFORT: ${{ vars.CLAUDE_EFFORT }}

@@ -1,0 +1,387 @@
+"""Compare des modèles sur des prompts réels du worker, sans rien écrire en base.
+
+Rejoue les N dernières fenêtres GDELT déjà traitées par le worker (un fichier de 15 min chacune) avec les histoires
+actives et les sujets de la semaine d'aujourd'hui, comme un passage DRY_RUN : mêmes filtres (adresses sans titre,
+pages d'archive, sources jamais gardées), mêmes regroupements de reprises, mêmes rattachements automatiques par
+embeddings, même manifeste (neuf, sans journal) et même texte des articles. Les adresses déjà vues et les empreintes
+sont ignorées : ces articles ont déjà été traités, sinon rien ne partirait au modèle.
+
+Chaque prompt part à la référence, puis à chaque candidat OpenRouter (un modèle à la fois, sans repli).
+
+Lecture seule : histoires actives, sujets de la semaine, sources ignorées, derniers passages et, avec la référence
+« historique », les rattachements enregistrés. Rien n'est écrit en base.
+
+Usage :
+  python tools/compare_models.py [--n 4] [--modeles id1,id2] [--reference MODELE|historique|aucun]
+                                 [--etape principal|tri] [--sortie rapport.md] [--brut reponses.json]
+
+  --modeles    défaut : tous les modèles gratuits utilisables du catalogue OpenRouter (critères du worker)
+  --reference  défaut : CLAUDE_MODEL (appel principal) ou TRI_MODEL (tri), appelé en direct (payant) ;
+               « historique » : décision enregistrée en production par le worker (gratuit, appel principal seulement)
+
+Variables : SUPABASE_URL, SUPABASE_SECRET_KEY, OPENROUTER_API_KEY, ANTHROPIC_API_KEY (référence Claude),
+HF_TOKEN et EMBED_CACHE (facultatifs), CLAUDE_EFFORT (effort de la référence Claude).
+
+À garder en tête : les histoires actives sont celles d'aujourd'hui, et celles nées de ces articles y figurent déjà.
+Rattacher y est donc plus facile que dans un vrai passage, pour tous les modèles : la comparaison vaut entre modèles,
+et une nouvelle histoire très proche d'une histoire existante y est d'autant plus suspecte (doublon probable).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "worker"))
+import worker as w  # noqa: E402
+
+ECARTE = "écarté"
+NOUVELLE = "nouvelle"
+
+
+# --------------------------------------------------------------------------- Prompts (lecture seule)
+
+def preparer_prompts(http: httpx.Client, n: int, threads: list[dict], known_tags: list[dict]) -> list[dict]:
+    """Prompts des N dernières fenêtres déjà traitées par le worker, construits comme dans un passage."""
+    maintenant = dt.datetime.now(dt.timezone.utc)
+    files = w.list_recent_files(http, maintenant)
+    previous, _, _ = w.etat_passages(http)
+    traites = [f for f in files if previous is None or f[2] <= previous]
+    choisis = traites[-n:]
+    if not choisis:
+        return []
+    manifeste, _ = w.construire_manifeste(threads, known_tags, maintenant)
+    ignorees = w.sources_ignorees(http)
+    prompts = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for chemin, _, fin in choisis:
+            rows = w.load_rows([w.download(http, chemin, Path(tmp))])
+            articles, _ = w.filtrer_sources(w.group_mirrors(rows), ignorees)
+            routing = w.route_articles(articles, threads, {})
+            ks = routing["to_claude"]
+            if len(ks) > w.MAX_ARTICLES:   # comme le worker : les sondes d'abord
+                sondes = [k for k in ks if k in routing["probes"]]
+                ks = sorted(sondes + [k for k in ks if k not in routing["probes"]][:w.MAX_ARTICLES - len(sondes)])
+            envoyes = [articles[k] for k in ks]
+            probe_of = {i: routing["probes"][k] for i, k in enumerate(ks) if k in routing["probes"]}
+            a_trier = [articles[k] for k in ks if k not in routing["probes"]]
+            prompts.append({
+                "fichier": chemin, "fin": fin.isoformat(), "articles": envoyes, "a_trier": a_trier,
+                "principal": w.prompt_blocks(manifeste, [], w.articles_texte(envoyes, probe_of), False),
+                "tri": w.prompt_tri(a_trier, threads),
+            })
+            w.log(f"Fenêtre {fin:%d/%m %H:%M} UTC : {len(envoyes)} article(s) pour l'appel principal "
+                  f"(dont {len(probe_of)} sonde(s)), {len(a_trier)} pour le tri")
+    return prompts
+
+
+def rattachements_enregistres(http: httpx.Client, urls: list[str]) -> dict[str, int]:
+    """Histoire de chaque adresse dans thread_articles (décision prise en production)."""
+    out: dict[str, int] = {}
+    for i in range(0, len(urls), 30):
+        liste = ",".join('"' + u.replace("\\", "\\\\").replace('"', '\\"') + '"' for u in urls[i:i + 30])
+        r = http.get(f"{os.environ['SUPABASE_URL']}/rest/v1/thread_articles",
+                     params={"select": "article_url,thread_id", "article_url": f"in.({liste})"},
+                     headers=w.supabase_headers())
+        r.raise_for_status()
+        for row in r.json():
+            out.setdefault(row["article_url"], row["thread_id"])
+    return out
+
+
+def decisions_historiques(http: httpx.Client, articles: list[dict], histoires: set[int]) -> dict[int, object]:
+    urls = [m["url"] for a in articles for m in [a] + a["mirrors"]]
+    tids = rattachements_enregistres(http, urls)
+    out = {}
+    for i, a in enumerate(articles):
+        tid = next((tids[m["url"]] for m in [a] + a["mirrors"] if m["url"] in tids), None)
+        out[i] = tid if tid in histoires else (NOUVELLE if tid else ECARTE)
+    return out
+
+
+# --------------------------------------------------------------------------- Appels
+
+def appeler(modele: str, fournisseur: str, prompt: dict, etape: str) -> dict:
+    system, schema = (w.SYSTEM, w.SCHEMA) if etape == "principal" else (w.SYSTEM_TRI, w.SCHEMA_TRI)
+    debut = time.monotonic()
+    try:
+        data, usage = w.ask_llm(system, prompt[etape], schema, etape, fournisseur=fournisseur, modeles=modele)
+        return {"ok": True, "data": data, "usage": usage, "latence": time.monotonic() - debut}
+    except Exception as e:   # noté dans le rapport, la comparaison continue
+        return {"ok": False, "erreur": f"{type(e).__name__} : {str(e)[:300]}", "usage": getattr(e, "usage", {}),
+                "latence": time.monotonic() - debut}
+
+
+def decisions(groups: list[dict], n: int, histoires: set[int]) -> dict[int, object]:
+    """Sort de chaque article envoyé : identifiant de l'histoire, NOUVELLE ou ECARTE (premier groupe gagnant,
+    comme dans build_groups)."""
+    d: dict[int, object] = {}
+    for g in groups:
+        sid = g["existing_story_id"]
+        for i in g["article_ids"]:
+            if 0 <= i < n and i not in d:
+                d[i] = sid if sid in histoires else NOUVELLE
+    return {i: d.get(i, ECARTE) for i in range(n)}
+
+
+def pct(num: float, den: float) -> str:
+    return f"{100 * num / den:.0f} %" if den else "—"
+
+
+def nom_ligne(modele: str, reference: str) -> str:
+    return f"`{modele}` (référence)" if f"`{modele}`" in reference else f"`{modele}`"
+
+
+# --------------------------------------------------------------------------- Appel principal
+
+def mesurer_principal(modele: str, resultats: list[dict], prompts: list[dict], refs: list[dict | None],
+                      histoires: set[int], doublons: dict) -> dict:
+    m = {"modele": modele, "n": len(prompts), "ok": 0, "ids": 0, "inconnues": 0, "nouvelles": 0, "rattach": 0,
+         "acc_r": [0, 0], "acc_g": [0, 0], "doublons": 0, "latences": [], "extraits": [], "evolutions": [],
+         "erreurs": [], "exemples_doublons": []}
+    for res, prompt, ref in zip(resultats, prompts, refs):
+        m["latences"].append(res["latence"])
+        if not res["ok"]:
+            m["erreurs"].append(f"{prompt['fichier'].rsplit('/', 1)[-1]} : {res['erreur']}")
+            continue
+        m["ok"] += 1
+        n = len(prompt["articles"])
+        groups = res["data"]["groups"]
+        m["ids"] += sum(1 for g in groups for i in g["article_ids"] if not 0 <= i < n)
+        m["inconnues"] += sum(1 for g in groups if g["existing_story_id"] not in histoires | {0})
+        for g in groups:
+            if g["existing_story_id"] == 0 and g["article_ids"]:
+                m["nouvelles"] += 1
+                sim, proche = doublons.get(id(g), (0.0, ""))
+                if sim >= SEUIL_DOUBLON:
+                    m["doublons"] += 1
+                    m["exemples_doublons"].append(f"« {g['title']} » ≈ « {proche} » ({sim:.2f})")
+                if len(m["extraits"]) < 3:
+                    m["extraits"].append(f"**{g['title']}** ({g['category']}) — {g['summary'][:260]}")
+            elif g["existing_story_id"] in histoires:
+                m["rattach"] += 1
+                if g["update"] and len(m["evolutions"]) < 2:
+                    m["evolutions"].append(f"#{g['existing_story_id']} : {g['update'][:200]}")
+        if ref is not None:
+            dec = decisions(groups, n, histoires)
+            for i, r in ref.items():
+                m["acc_g"][1] += 1
+                m["acc_g"][0] += dec[i] == r
+                if isinstance(r, int):
+                    m["acc_r"][1] += 1
+                    m["acc_r"][0] += dec[i] == r
+    return m
+
+
+def doublons_probables(groupes: list[dict], threads: list[dict]) -> dict:
+    """Pour chaque nouvelle histoire : similarité (embeddings du worker, titre et résumé) avec l'histoire existante
+    la plus proche, et son titre. Clé : id() du groupe."""
+    if not groupes or not threads:
+        return {}
+    A = w.embed([f"{g['title']}. {g['summary']}" for g in groupes])
+    T = w.embed([f"{t['title']}. {t['summary']}" for t in threads])
+    S = A @ T.T
+    return {id(g): (float(S[k].max()), threads[int(S[k].argmax())]["title"]) for k, g in enumerate(groupes)}
+
+
+def rapport_principal(mesures: list[dict], reference: str, prompts: list[dict]) -> str:
+    n_art = sum(len(p["articles"]) for p in prompts)
+    lignes = [
+        f"## Appel principal — {len(prompts)} prompt(s), {n_art} article(s) envoyés au total",
+        "",
+        f"Référence : {reference}. Doublon probable : nouvelle histoire dont le titre et le résumé ressemblent à une "
+        f"histoire déjà suivie (similarité ≥ {SEUIL_DOUBLON:.2f}, seuil du rattachement automatique).",
+        "",
+        "| Modèle | JSON valide | Ids d'articles invalides | Histoires inconnues | Nouvelles / rattachements "
+        "| Accord rattachements | Accord global | Doublons probables | Latence moy. (max) |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for m in mesures:
+        lat = m["latences"]
+        lignes.append(
+            f"| {nom_ligne(m['modele'], reference)} | {pct(m['ok'], m['n'])} | {m['ids']} | {m['inconnues']} "
+            f"| {m['nouvelles']} / {m['rattach']} | {pct(*m['acc_r'])} | {pct(*m['acc_g'])} "
+            f"| {m['doublons']} / {m['nouvelles']} | {sum(lat) / max(len(lat), 1):.0f} s ({max(lat, default=0):.0f} s) |")
+    lignes += ["", "Accord rattachements : part des articles que la référence rattache à une histoire suivie, "
+               "rattachés à la même histoire. Accord global : même sort (écarté, nouvelle histoire ou même histoire "
+               "suivie) sur tous les articles. Calculés sur les prompts où les deux réponses sont valides."]
+    for m in mesures:
+        lignes += ["", f"### `{m['modele']}`", ""]
+        lignes += [f"- {e}" for e in m["extraits"]] or ["- (aucune nouvelle histoire)"]
+        lignes += [f"- évolution {e}" for e in m["evolutions"]]
+        lignes += [f"- doublon probable : {e}" for e in m["exemples_doublons"][:3]]
+        lignes += [f"- erreur : {e}" for e in m["erreurs"]]
+    return "\n".join(lignes)
+
+
+# --------------------------------------------------------------------------- Tri
+
+def mesurer_tri(modele: str, resultats: list[dict], prompts: list[dict], refs: list[set | None]) -> dict:
+    m = {"modele": modele, "n": len(prompts), "ok": 0, "ids": 0, "ecartes": 0, "candidats": 0,
+         "garde": [0, 0], "ecarte": [0, 0], "latences": [], "risques": [], "erreurs": []}
+    for res, prompt, ref in zip(resultats, prompts, refs):
+        m["latences"].append(res["latence"])
+        if not res["ok"]:
+            m["erreurs"].append(f"{prompt['fichier'].rsplit('/', 1)[-1]} : {res['erreur']}")
+            continue
+        m["ok"] += 1
+        n = len(prompt["a_trier"])
+        brut = res["data"]["ecarter"]
+        m["ids"] += sum(1 for i in brut if not 0 <= i < n)
+        ecarter = {i for i in brut if 0 <= i < n}
+        m["ecartes"] += len(ecarter)
+        m["candidats"] += n
+        if ref is not None:
+            for i in range(n):
+                if i in ref:
+                    m["ecarte"][1] += 1
+                    m["ecarte"][0] += i in ecarter
+                else:
+                    m["garde"][1] += 1
+                    m["garde"][0] += i not in ecarter
+                    if i in ecarter and len(m["risques"]) < 5:
+                        a = prompt["a_trier"][i]
+                        m["risques"].append(f"{a['domain']} : {a['title_guess'][:90]}")
+    return m
+
+
+def rapport_tri(mesures: list[dict], reference: str, prompts: list[dict]) -> str:
+    lignes = [
+        f"## Premier tri — {len(prompts)} prompt(s), {sum(len(p['a_trier']) for p in prompts)} article(s) à trier",
+        "", f"Référence : {reference}.", "",
+        "| Modèle | JSON valide | Ids invalides | Écartés | Garde ce que la référence garde "
+        "| Écarte ce que la référence écarte | Latence moy. (max) |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for m in mesures:
+        lat = m["latences"]
+        lignes.append(
+            f"| {nom_ligne(m['modele'], reference)} | {pct(m['ok'], m['n'])} | {m['ids']} | {m['ecartes']} ({pct(m['ecartes'], m['candidats'])}) "
+            f"| {pct(*m['garde'])} | {pct(*m['ecarte'])} | {sum(lat) / max(len(lat), 1):.0f} s ({max(lat, default=0):.0f} s) |")
+    lignes += ["", "Écarter un article d'actualité est plus grave que d'en laisser passer un : la colonne « garde ce "
+               "que la référence garde » compte le plus."]
+    for m in mesures:
+        if m["risques"] or m["erreurs"]:
+            lignes += ["", f"### `{m['modele']}`", ""]
+            lignes += [f"- écarté, gardé par la référence : {r}" for r in m["risques"]]
+            lignes += [f"- erreur : {e}" for e in m["erreurs"]]
+    return "\n".join(lignes)
+
+
+# --------------------------------------------------------------------------- Main
+
+SEUIL_DOUBLON = w.AUTO_ATTACH
+
+
+def main() -> int:
+    global SEUIL_DOUBLON
+    p = argparse.ArgumentParser(description="Compare des modèles sur des prompts réels du worker (lecture seule).")
+    p.add_argument("--n", type=int, default=4, help="nombre de fenêtres GDELT rejouées (défaut 4)")
+    p.add_argument("--modeles", default="", help="modèles OpenRouter, séparés par des virgules "
+                                                 "(défaut : tous les gratuits utilisables)")
+    p.add_argument("--reference", default="", help="modèle Claude, « historique » ou « aucun »")
+    p.add_argument("--etape", choices=("principal", "tri"), default="principal")
+    p.add_argument("--pause", type=float, default=3.5, help="secondes entre deux appels OpenRouter (20 par minute au plus)")
+    p.add_argument("--seuil-doublon", type=float, default=w.AUTO_ATTACH)
+    p.add_argument("--sortie", help="fichier Markdown du rapport (en plus de la sortie standard)")
+    p.add_argument("--brut", help="fichier JSON des réponses brutes")
+    args = p.parse_args()
+    SEUIL_DOUBLON = args.seuil_doublon
+
+    reference = args.reference or (w.MODEL if args.etape == "principal" else w.TRI_MODEL)
+    claude = reference not in ("historique", "aucun")
+    if reference == "historique" and args.etape == "tri":
+        w.log("La référence « historique » ne vaut que pour l'appel principal (le tri n'est pas enregistré).")
+        return 2
+    manquant = [k for k in ("SUPABASE_URL", "SUPABASE_SECRET_KEY", "OPENROUTER_API_KEY")
+                + (("ANTHROPIC_API_KEY",) if claude else ()) if not os.environ.get(k)]
+    if manquant:
+        w.log(f"Variables manquantes : {', '.join(manquant)}")
+        return 2
+
+    candidats = [m.strip() for m in args.modeles.split(",") if m.strip()] or sorted(w.modeles_gratuits())
+    if not candidats:
+        w.log("Aucun modèle candidat.")
+        return 2
+    for m, raison in w.etat_preferes(candidats).items():
+        if raison:
+            w.log(f"  ! {m} : {raison} (comparé quand même)")
+
+    http = httpx.Client(timeout=60)
+    threads = w.rpc(http, "active_threads_v2", {"hours": w.ACTIVE_HOURS, "lim": w.MAX_THREADS})
+    try:
+        known_tags = w.rpc(http, "week_topics", {"days": 7, "lim": w.KNOWN_TAGS, "min_threads": 1})
+    except RuntimeError:
+        known_tags = []
+    histoires = {t["id"] for t in threads}
+    prompts = [pr for pr in preparer_prompts(http, args.n, threads, known_tags)
+               if pr["articles" if args.etape == "principal" else "a_trier"]]
+    if not prompts:
+        w.log("Aucun prompt à rejouer (pas de fenêtre déjà traitée avec des articles à envoyer).")
+        return 1
+    w.log(f"{len(prompts)} prompt(s), {len(threads)} histoires actives ; référence {reference} ; "
+          f"candidats : {', '.join(candidats)}")
+
+    # Référence, puis chaque candidat sur chaque prompt
+    reponses: dict[str, list[dict]] = {}
+    if claude:
+        reponses[reference] = [appeler(reference, "anthropic", pr, args.etape) for pr in prompts]
+    for modele in candidats:
+        reponses[modele] = []
+        for pr in prompts:
+            w.log(f"{modele} ← {pr['fichier'].rsplit('/', 1)[-1]}")
+            reponses[modele].append(appeler(modele, "openrouter", pr, args.etape))
+            time.sleep(args.pause)
+
+    ref_res = reponses.get(reference)
+    if args.etape == "principal":
+        if reference == "historique":
+            refs = [decisions_historiques(http, pr["articles"], histoires) for pr in prompts]
+            n_r = sum(isinstance(d, int) for r in refs for d in r.values())
+            n_e = sum(d == ECARTE for r in refs for d in r.values())
+            libelle = (f"décisions enregistrées en production ({n_r} article(s) rattaché(s) à une histoire suivie, "
+                       f"{n_e} écarté(s), {sum(len(r) for r in refs) - n_r - n_e} dans une histoire hors manifeste)")
+        elif claude:
+            refs = [decisions(r["data"]["groups"], len(pr["articles"]), histoires) if r["ok"] else None
+                    for r, pr in zip(ref_res, prompts)]
+            libelle = f"`{reference}` (appelé en direct)"
+        else:
+            refs, libelle = [None] * len(prompts), "aucune"
+        nouvelles = [g for rs in reponses.values() for r in rs if r["ok"]
+                     for g in r["data"]["groups"] if g["existing_story_id"] == 0 and g["article_ids"]]
+        proches = doublons_probables(nouvelles, threads)
+        mesures = [mesurer_principal(m, rs, prompts, refs, histoires, proches) for m, rs in reponses.items()]
+        rapport = rapport_principal(mesures, libelle, prompts)
+    else:
+        if claude:
+            refs = [{i for i in r["data"]["ecarter"] if isinstance(i, int)} if r["ok"] else None for r in ref_res]
+            libelle = f"`{reference}` (appelé en direct)"
+        else:
+            refs, libelle = [None] * len(prompts), "aucune"
+        mesures = [mesurer_tri(m, rs, prompts, refs) for m, rs in reponses.items()]
+        rapport = rapport_tri(mesures, libelle, prompts)
+
+    titre = (f"# Comparaison de modèles — {dt.datetime.now(dt.timezone.utc):%d/%m/%Y %H:%M} UTC\n\n"
+             f"Fenêtres : {', '.join(pr['fin'][:16].replace('T', ' ') for pr in prompts)} UTC.\n\n")
+    print(titre + rapport)
+    if args.sortie:
+        Path(args.sortie).write_text(titre + rapport + "\n", encoding="utf-8")
+    if args.brut:
+        Path(args.brut).write_text(json.dumps(
+            {"reference": reference, "etape": args.etape,
+             "prompts": [{"fichier": pr["fichier"], "fin": pr["fin"], "n_articles": len(pr["articles"])} for pr in prompts],
+             "reponses": reponses},
+            ensure_ascii=False, indent=1), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
