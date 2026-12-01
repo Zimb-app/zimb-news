@@ -62,6 +62,8 @@ jobs:
           VERIFICATION: ${{ vars.VERIFICATION }}
           OPENROUTER_TEMPERATURE: ${{ vars.OPENROUTER_TEMPERATURE }}
           EXTRAIT_CHARS: ${{ vars.EXTRAIT_CHARS }}
+          DOUBLONS: ${{ vars.DOUBLONS }}
+          DOUBLON_SIM: ${{ vars.DOUBLON_SIM }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
           CLAUDE_EFFORT: ${{ vars.CLAUDE_EFFORT }}

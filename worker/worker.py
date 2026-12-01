@@ -1254,6 +1254,112 @@ def verifier_textes(groups: list[dict], articles: list[dict], threads: list[dict
     return [g for gi, g in enumerate(groups) if gi not in refusees], stats
 
 
+# --------------------------------------------------------------------------- Garde-fou anti-doublon
+# Avant toute relecture, chaque nouvelle histoire proposée est comparée (embeddings du worker) aux histoires suivies ;
+# si l'une lui ressemble, un AUTRE modèle que l'auteur dit s'il s'agit du même événement. Si oui, ses articles sont
+# rattachés à l'histoire existante (sans texte : ni résumé ni évolution à publier) au lieu de créer un doublon.
+# En cas d'échec de cette vérification, rien n'est fusionné : la nouvelle histoire suit la relecture normale.
+DOUBLONS = (os.environ.get("DOUBLONS") or "auto").strip().lower()   # auto = comme VERIFICATION ; 1 ; 0
+DOUBLON_SIM = float(os.environ.get("DOUBLON_SIM") or AUTO_ATTACH)    # ressemblance histoire ↔ histoire à soumettre
+DOUBLON_CANDIDATS = 3
+
+SYSTEM_DOUBLON = """Tu évites les doublons sur un site qui suit les histoires dont la presse francophone parle le plus. Pour chaque NOUVELLE HISTOIRE proposée, on te donne les histoires déjà suivies qui lui ressemblent le plus.
+
+Si la nouvelle histoire traite du même événement précis qu'une de ces histoires, ou de sa suite directe (nouveau bilan, réaction, décision dans la même affaire), réponds l'identifiant de cette histoire. Sinon, réponds 0.
+Un même thème général (même pays, même dossier, même personne) ne suffit pas : il faut le même événement. Dans le doute, réponds 0.
+Réponds pour chaque nouvelle histoire, avec son numéro."""
+
+SCHEMA_DOUBLON = {
+    "type": "object",
+    "properties": {
+        "reponses": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}, "histoire": {"type": "integer"}},
+                "required": ["id", "histoire"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["reponses"],
+    "additionalProperties": False,
+}
+
+
+def doublons_actifs() -> bool:
+    if DOUBLONS in ("1", "oui", "true"):
+        return True
+    if DOUBLONS in ("0", "non", "false"):
+        return False
+    return verification_active()
+
+
+def candidats_doublons(groups: list[dict], threads: list[dict], seuil: float | None = None) -> dict[int, list]:
+    """{indice du groupe : [(histoire, similarité)…]} pour chaque nouvelle histoire qui ressemble à des histoires
+    suivies (DOUBLON_CANDIDATS au plus, similarité ≥ seuil)."""
+    seuil = DOUBLON_SIM if seuil is None else seuil
+    nouvelles = [gi for gi, g in enumerate(groups) if not g["thread_id"]]
+    if not nouvelles or not threads:
+        return {}
+    N = embed([f"{groups[gi]['title']}. {groups[gi]['summary']}" for gi in nouvelles])
+    T = embed([f"{t['title']}. {t['summary']}" for t in threads])
+    S = N @ T.T
+    out = {}
+    for r, gi in enumerate(nouvelles):
+        proches = [(threads[j], float(S[r, j])) for j in np.argsort(-S[r])[:DOUBLON_CANDIDATS] if S[r, j] >= seuil]
+        if proches:
+            out[gi] = proches
+    return out
+
+
+def fusionner_doublons(groups: list[dict], threads: list[dict], auteur: str, *, modeles: list[str] | None = None,
+                       fournisseur: str | None = None) -> tuple[list[dict], dict]:
+    """Rattache à une histoire suivie les nouvelles histoires qui en sont des doublons (voir plus haut).
+    Retourne (groupes, relevé : candidats soumis, fusionnés, modèle, consommation, fusions)."""
+    stats = {"doublons_candidats": 0, "doublons_fusionnes": 0, "doublons_modele": "",
+             "doublons_input_tokens": 0, "doublons_output_tokens": 0, "fusions": []}
+    candidats = list(candidats_doublons(groups, threads).items())
+    stats["doublons_candidats"] = len(candidats)
+    if not candidats:
+        return groups, stats
+    blocs = []
+    for k, (gi, proches) in enumerate(candidats):
+        g = groups[gi]
+        blocs.append(f"NOUVELLE HISTOIRE [{k}] : {g['title']} — {g['summary']}\nHistoires suivies proches :\n"
+                     + "\n".join(f"- #{t['id']} ({t['category']}) {t['title']} — {t['summary']}" for t, _ in proches))
+    permis = [{t["id"] for t, _ in proches} | {0} for _, proches in candidats]
+
+    def valider(d: dict) -> None:
+        vus = {r["id"]: r["histoire"] for r in d["reponses"]}
+        if sorted(vus) != list(range(len(candidats))):
+            raise ValueError(f"réponses pour {sorted(vus)[:10]} au lieu de 0 à {len(candidats) - 1}")
+        hors = [k for k, h in vus.items() if h not in permis[k]]
+        if hors:
+            raise ValueError(f"histoire hors des candidates pour {hors[:5]}")
+
+    try:
+        data, u = ask_llm(SYSTEM_DOUBLON, "\n\n".join(blocs), SCHEMA_DOUBLON, "verification", fournisseur=fournisseur,
+                          modeles=modeles or modeles_verification(auteur), valider=valider)
+    except Exception as e:   # pas de fusion : la nouvelle histoire suit la relecture normale
+        log(f"  ! vérification des doublons impossible ({str(e)[:200]}) : aucune fusion")
+        return groups, stats
+    stats.update(doublons_modele=u.get("model", ""), doublons_input_tokens=u.get("input_tokens", 0),
+                 doublons_output_tokens=u.get("output_tokens", 0))
+    reponses = {r["id"]: r["histoire"] for r in data["reponses"]}
+    for k, (gi, proches) in enumerate(candidats):
+        tid = reponses.get(k, 0)
+        if not tid or tid not in permis[k]:
+            continue
+        t = next(t for t, _ in proches if t["id"] == tid)
+        g = groups[gi]
+        log(f"  ⇄ doublon : « {g['title'][:90]} » rattachée à #{tid} « {t['title'][:90]} »")
+        stats["fusions"].append({"titre": g["title"][:200], "histoire": tid})
+        g.update(thread_id=tid, title="", summary="", update="", category=t["category"], tags=[])
+        stats["doublons_fusionnes"] += 1
+    return groups, stats
+
+
 SOURCES_MAX = 5   # sources affichées par texte : [1] à [5]
 
 
@@ -1640,6 +1746,12 @@ def main() -> int:
 
     ignored: set[int] = set()
     groups = build_groups(raw, prompt_articles, known_ids, ignored)
+    doublons: dict = {}
+    if raw and doublons_actifs():   # avant la relecture : une histoire fusionnée n'a plus de texte à relire
+        groups, doublons = fusionner_doublons(groups, threads, usage["model"])
+        if doublons["doublons_candidats"]:
+            log(f"Doublons : {doublons['doublons_fusionnes']}/{doublons['doublons_candidats']} nouvelle(s) histoire(s) "
+                f"rattachée(s) à une histoire suivie ({doublons['doublons_modele'] or 'pas de réponse'})")
     verif: dict = {}
     if raw and verification_active():
         try:
@@ -1693,6 +1805,8 @@ def main() -> int:
             "cache": bool(manif and manif["cache"]) and LLM_PROVIDER == "anthropic",
             "gardes": sum(1 for g in groups for m in g["members"] if not m["mirror"]),
             **{k: v for k, v in verif.items() if k != "refus"},
+            **{k: v for k, v in doublons.items() if k != "fusions"},
+            **({"doublons_fusions": doublons["fusions"][:10]} if doublons.get("fusions") else {}),
             **({"verif_refus": verif["refus"][:10]} if verif.get("refus") else {}),
         },
         "empreintes": [{"u": m["url"], "e": m["_fp"], "s": m["_slug"], "d": m["domain"], "a": flag}
