@@ -1254,6 +1254,46 @@ def verifier_textes(groups: list[dict], articles: list[dict], threads: list[dict
     return [g for gi, g in enumerate(groups) if gi not in refusees], stats
 
 
+SOURCES_MAX = 5   # sources affichées par texte : [1] à [5]
+
+
+def sources_des_textes(groups: list[dict], threads: list[dict]) -> list[dict]:
+    """Pour chaque texte publié (résumé d'une nouvelle histoire, nouveau titre, évolution), ses articles sources dans
+    l'ordre d'affichage : l'article qui contient la preuve d'abord, puis les autres articles du groupe, les reprises
+    en dernier ; SOURCES_MAX au plus. À calculer avant merge_auto (les articles rattachés automatiquement n'ont pas
+    servi à rédiger le texte). `_g` : groupe d'origine, retiré avant l'envoi (voir textes_publies)."""
+    titres = {t["id"]: t["title"] for t in threads}
+    out = []
+    for g in groups:
+        champs = []
+        if not g["thread_id"]:
+            champs.append(("resume", g["summary"]))
+        else:
+            if g["title"] and g["title"] != titres.get(g["thread_id"]):
+                champs.append(("titre", g["title"]))
+            if g["update"]:
+                champs.append(("evolution", g["update"]))
+        if not champs:
+            continue
+        membres = [m for m in g["members"] if not m["mirror"]] + [m for m in g["members"] if m["mirror"]]
+        if g.get("_preuve"):
+            # tri stable : articles originaux avant les reprises, et parmi eux celui qui contient la preuve d'abord
+            membres.sort(key=lambda m: (m["mirror"], not citation_trouvee(g["_preuve"], [m["_a"]])))
+        urls = list(dict.fromkeys(m["url"] for m in membres))[:SOURCES_MAX]
+        if not urls:
+            continue
+        out += [{"champ": c, "texte": texte, "membre": urls[0], "sources": urls, "_g": g} for c, texte in champs]
+    return out
+
+
+def textes_publies(textes: list[dict], groups: list[dict]) -> list[dict]:
+    """Textes dont le groupe est toujours publié après merge_auto (un groupe vidé par les rattachements automatiques
+    disparaît) et dont l'article repère y figure encore."""
+    gardes = {id(g): {m["url"] for m in g["members"]} for g in groups}
+    return [{k: v for k, v in t.items() if k != "_g"} for t in textes
+            if t["membre"] in gardes.get(id(t["_g"]), set())]
+
+
 def clean_tags(tags: list[str]) -> list[str]:
     """Minuscules, espaces normalisés, sans doublon, sans catégorie ni sujet trop long."""
     out = []
@@ -1612,7 +1652,9 @@ def main() -> int:
         if verif["verif_elements"]:
             log(f"Relecture par {verif['verif_modele'] or '(aucun appel)'} : {verif['verif_rejets']}/"
                 f"{verif['verif_elements']} texte(s) refusé(s), dont {verif['verif_rejets_citation']} sans preuve valable")
+    textes = sources_des_textes(groups, threads)   # avant les rattachements automatiques
     groups = merge_auto(groups, routing["auto"], articles, threads, routing["reprises"])
+    textes = textes_publies(textes, groups)
     payload = {
         **base, **usage, "status": "ok",
         "articles": [public_fields(m["_a"]) for g in groups for m in g["members"]],
@@ -1669,6 +1711,12 @@ def main() -> int:
             break
         except (RuntimeError, httpx.HTTPError) as e:   # relevé déjà enregistré : on perd au pire empreintes et cache
             log(f"Empreintes et manifeste non enregistrés (essai {essai}) : {str(e)[:300]}")
+    if textes:   # sources des textes publiés, pour les renvois [1], [2]… du site
+        try:
+            n = rpc(http, "news_sources_textes", {"payload": {"run_id": run_id, "textes": textes}})
+            log(f"Sources : {n} renvoi(s) enregistré(s) pour {len(textes)} texte(s)")
+        except (RuntimeError, httpx.HTTPError) as e:   # base pas encore migrée : textes publiés sans renvois
+            log(f"Sources des textes non enregistrées : {str(e)[:300]}")
 
     titles = {t["id"]: t["title"] for t in threads}
     n_new = sum(1 for g in groups if not g["thread_id"])
