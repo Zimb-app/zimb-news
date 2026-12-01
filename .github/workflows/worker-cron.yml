@@ -57,6 +57,7 @@ jobs:
           PREFERES_TRI: ${{ vars.PREFERES_TRI }}
           OPENROUTER_TIMEOUT: ${{ vars.OPENROUTER_TIMEOUT }}
           OPENROUTER_EFFORT: ${{ vars.OPENROUTER_EFFORT }}
+          OPENROUTER_EFFORT_TRI: ${{ vars.OPENROUTER_EFFORT_TRI }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
           CLAUDE_EFFORT: ${{ vars.CLAUDE_EFFORT }}

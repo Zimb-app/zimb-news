@@ -68,6 +68,7 @@ jobs:
           AUTO_ATTACH: ${{ vars.AUTO_ATTACH }}
           OPENROUTER_TIMEOUT: ${{ vars.OPENROUTER_TIMEOUT }}
           OPENROUTER_EFFORT: ${{ vars.OPENROUTER_EFFORT }}
+          OPENROUTER_EFFORT_TRI: ${{ vars.OPENROUTER_EFFORT_TRI }}
           EMBED_CACHE: .cache/fastembed
 
       - uses: actions/upload-artifact@v4

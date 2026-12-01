@@ -104,7 +104,8 @@ curl -H "x-api-key: $ZN_KEY" ".../news-api/topics/informatique-quantique/digest?
 | `PREFERES_PRINCIPAL` | variable, facultatif | Modèles gratuits de l'appel principal, par ordre de préférence, séparés par des virgules |
 | `PREFERES_TRI` | variable, facultatif | Modèles gratuits du premier tri, même format |
 | `OPENROUTER_TIMEOUT` | variable, facultatif | Défaut `240` : secondes d'attente par appel OpenRouter |
-| `OPENROUTER_EFFORT` | variable, facultatif | Effort de raisonnement demandé aux modèles OpenRouter (`low`, `medium`…), rien n'est envoyé si vide |
+| `OPENROUTER_EFFORT` | variable, facultatif | Effort de raisonnement demandé aux modèles OpenRouter pour l'appel principal (`low`, `medium`…) ; rien n'est envoyé si vide (défaut) |
+| `OPENROUTER_EFFORT_TRI` | variable, facultatif | Défaut `low` : effort de raisonnement du tri. Dans les deux cas, envoyé seulement si tous les modèles appelés l'acceptent |
 | `HF_TOKEN` | secret, facultatif | Token Hugging Face (lecture), évite les limites de débit |
 | `CLAUDE_MODEL` | variable, facultatif | Défaut `claude-opus-5-5` |
 | `CLAUDE_EFFORT` | variable, facultatif | Défaut `medium` (`low` pour réduire le coût) |
