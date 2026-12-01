@@ -3,8 +3,6 @@ name: etalonnage-embeddings
 # propose les seuils du worker. Lecture seule : rien n'est écrit en base. Rapport dans le résumé du job.
 
 on:
-  push:   # TEMPORAIRE : premier lancement avant fusion, retiré avant la fusion
-    branches: [etalonnage-embeddings]
   workflow_dispatch:
     inputs:
       jours:
