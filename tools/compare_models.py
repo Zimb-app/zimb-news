@@ -32,9 +32,12 @@ et une nouvelle histoire très proche d'une histoire existante y est d'autant pl
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime as dt
 import json
 import os
+import random
+import re
 import sys
 import tempfile
 import time
@@ -112,7 +115,10 @@ def decisions_historiques(http: httpx.Client, articles: list[dict], histoires: s
 # --------------------------------------------------------------------------- Appels
 
 def appeler(modele: str, fournisseur: str, prompt: dict, etape: str) -> dict:
-    system, schema = (w.SYSTEM, w.SCHEMA) if etape == "principal" else (w.SYSTEM_TRI, w.SCHEMA_TRI)
+    # comme dans le worker : garde-fous (prudence, preuve) pour les modèles OpenRouter, prompt d'origine pour Claude
+    garde_fous = fournisseur == "openrouter"
+    system, schema = ((w.system_principal(garde_fous), w.schema_principal(garde_fous)) if etape == "principal"
+                      else (w.SYSTEM_TRI, w.SCHEMA_TRI))
     debut = time.monotonic()
     try:
         data, usage = w.ask_llm(system, prompt[etape], schema, etape, fournisseur=fournisseur, modeles=modele)
@@ -153,7 +159,8 @@ def mesurer_principal(modele: str, resultats: list[dict], prompts: list[dict], r
                       histoires: set[int], doublons: dict) -> dict:
     m = {"modele": modele, "n": len(prompts), "ok": 0, "ids": 0, "inconnues": 0, "nouvelles": 0, "rattach": 0,
          "acc_r": [0, 0], "acc_g": [0, 0], "doublons": 0, "latences": [], "extraits": [], "evolutions": [],
-         "erreurs": [], "exemples_doublons": [], "relus": 0, "refuses": 0, "refus": [], "relecture_ko": 0}
+         "erreurs": [], "exemples_doublons": [], "relus": 0, "refuses": 0, "refus": [], "relecture_ko": 0,
+         "sans_preuve": 0}
     for res, prompt, ref in zip(resultats, prompts, refs):
         m["latences"].append(res["latence"])
         if not res["ok"]:
@@ -167,6 +174,7 @@ def mesurer_principal(modele: str, resultats: list[dict], prompts: list[dict], r
         elif v:
             m["relus"] += v["verif_elements"]
             m["refuses"] += v["verif_rejets"]
+            m["sans_preuve"] += v.get("verif_rejets_citation", 0)
             m["refus"] += [f"{r['champ']} « {r['texte'][:160]} » — {r['probleme'][:200]} ({v['verif_modele']})"
                            for r in v["refus"]]
         n = len(prompt["articles"])
@@ -222,7 +230,8 @@ def rapport_principal(mesures: list[dict], reference: str, prompts: list[dict]) 
     ]
     for m in mesures:
         lat = m["latences"]
-        relecture = f"{m['refuses']} / {m['relus']}" if m["relus"] or m["relecture_ko"] else "—"
+        relecture = (f"{m['refuses']} / {m['relus']}" + (f" (dont {m['sans_preuve']} sans preuve)" if m["sans_preuve"]
+                                                          else "")) if m["relus"] or m["relecture_ko"] else "—"
         lignes.append(
             f"| {nom_ligne(m['modele'], reference)} | {pct(m['ok'], m['n'])} | {m['ids']} | {m['inconnues']} "
             f"| {m['nouvelles']} / {m['rattach']} | {pct(*m['acc_r'])} | {pct(*m['acc_g'])} "
@@ -240,6 +249,90 @@ def rapport_principal(mesures: list[dict], reference: str, prompts: list[dict]) 
         lignes += [f"- refusé à la relecture : {e}" for e in m["refus"][:6]]
         lignes += [f"- doublon probable : {e}" for e in m["exemples_doublons"][:3]]
         lignes += [f"- erreur : {e}" for e in m["erreurs"]]
+    return "\n".join(lignes)
+
+
+# --------------------------------------------------------------------------- Pièges (taux de détection des relecteurs)
+# Des textes acceptés à la relecture sont faussés exprès (sens inversé, chiffre modifié, nom remplacé), puis soumis,
+# mélangés aux originaux, à chaque relecteur : on mesure ce qu'il rattrape et ce qu'il refuse à tort.
+
+INVERSIONS = [("acquitté", "condamné"), ("acquittée", "condamnée"), ("acquittés", "condamnés"), ("hausse", "baisse"),
+              ("augmente", "diminue"), ("augmenté", "diminué"), ("adopté", "rejeté"), ("adoptée", "rejetée"),
+              ("autorise", "interdit"), ("autorisé", "interdit"), ("autorisée", "interdite"), ("accepte", "refuse"),
+              ("accepté", "refusé"), ("gagne", "perd"), ("victoire", "défaite"), ("remporte", "perd"),
+              ("ouvre", "ferme"), ("libéré", "incarcéré"), ("suspend", "reprend"), ("confirme", "dément")]
+NOM_PROPRE = re.compile(r"\b[A-ZÉÈÀÂÎ][a-zéèêëàâîïôûç'-]{2,}")
+
+
+def corrompre(texte: str, noms: list[str]) -> tuple[str, str] | None:
+    """Version faussée d'un texte, et la nature de la faute ; None si aucune faute simple n'est applicable."""
+    for a, b in INVERSIONS:
+        for x, y in ((a, b), (b, a)):
+            faux = re.sub(rf"\b{x}\b", y, texte, count=1)
+            if faux != texte:
+                return faux, "sens inversé"
+    m = w.NOMBRE.search(texte)
+    if m:
+        valeur = int(float(re.sub(r"[   ]", "", m.group()).replace(",", ".")))
+        return texte[:m.start()] + str(valeur * 2 + 3) + texte[m.end():], "chiffre modifié"
+    for m in NOM_PROPRE.finditer(texte):
+        if m.start() == 0 or texte[max(0, m.start() - 2):m.start()] in (". ", "? ", "! ", "« ", "— "):
+            continue   # début de phrase : pas forcément un nom propre
+        autres = [n for n in noms if n != m.group() and n not in texte]
+        if autres:
+            return texte[:m.start()] + autres[len(m.group()) % len(autres)] + texte[m.end():], "nom remplacé"
+    return None
+
+
+def tester_pieges(acceptes: list[dict], relecteurs: list[str], n: int, pause: float) -> list[dict]:
+    hasard = random.Random(1)   # tirage reproductible
+    noms = sorted({m.group() for it in acceptes for m in NOM_PROPRE.finditer(it["texte"]) if m.start() > 0})
+    lot = []
+    for it in hasard.sample(acceptes, len(acceptes)):
+        faux = corrompre(it["texte"], noms)
+        if faux and len(lot) < 2 * n:
+            lot += [{**it, "_nature": None}, {**it, "texte": faux[0], "_nature": faux[1]}]
+    hasard.shuffle(lot)
+    resultats = []
+    for relecteur in relecteurs:
+        res = {"relecteur": relecteur, "pieges": collections.Counter(), "rattrapes": collections.Counter(),
+               "originaux": 0, "refus_originaux": 0, "erreur": ""}
+        try:
+            data, _ = w.ask_llm(w.SYSTEM_VERIF, w.texte_verification(lot), w.SCHEMA_VERIF, "verification",
+                                fournisseur="openrouter", modeles=[relecteur],
+                                valider=lambda d: w.verifier_verdicts(d, len(lot)))
+            verdicts = {v["id"]: v for v in data["verdicts"]}
+            for k, it in enumerate(lot):
+                refuse = not (verdicts[k]["fidele"] and verdicts[k]["prudent"])
+                if it["_nature"]:
+                    res["pieges"][it["_nature"]] += 1
+                    res["rattrapes"][it["_nature"]] += refuse
+                else:
+                    res["originaux"] += 1
+                    res["refus_originaux"] += refuse
+        except Exception as e:   # noté dans le rapport
+            res["erreur"] = f"{type(e).__name__} : {str(e)[:200]}"
+        resultats.append(res)
+        time.sleep(pause)
+    return resultats
+
+
+def rapport_pieges(resultats: list[dict]) -> str:
+    natures = ("sens inversé", "chiffre modifié", "nom remplacé")
+    lignes = ["## Pièges : ce que chaque relecteur rattrape", "",
+              "Textes acceptés à la relecture, faussés exprès puis soumis à chaque relecteur, mélangés aux originaux.",
+              "", "| Relecteur | Pièges rattrapés | " + " | ".join(natures) + " | Originaux refusés |",
+              "|---|---|---|---|---|---|"]
+    for r in resultats:
+        if r["erreur"]:
+            lignes.append(f"| `{r['relecteur']}` | erreur : {r['erreur']} | | | | |")
+            continue
+        total, pris = sum(r["pieges"].values()), sum(r["rattrapes"].values())
+        lignes.append(f"| `{r['relecteur']}` | {pris} / {total} ({pct(pris, total)}) | "
+                      + " | ".join(f"{r['rattrapes'][x]} / {r['pieges'][x]}" for x in natures)
+                      + f" | {r['refus_originaux']} / {r['originaux']} |")
+    lignes += ["", "Originaux refusés : textes déjà acceptés par un autre relecteur, refusés par celui-ci (sévérité "
+               "ou désaccord). Les chiffres modifiés sont aussi signalés au relecteur comme absents des sources."]
     return "\n".join(lignes)
 
 
@@ -314,10 +407,14 @@ def main() -> int:
     p.add_argument("--seuil-doublon", type=float, default=w.AUTO_ATTACH)
     p.add_argument("--sortie", help="fichier Markdown du rapport (en plus de la sortie standard)")
     p.add_argument("--brut", help="fichier JSON des réponses brutes")
+    p.add_argument("--extrait", type=int, default=700, help="longueur des extraits envoyés (défaut 700, comme le "
+                                                             "worker en mode openrouter)")
+    p.add_argument("--pieges", type=int, default=12, help="textes piégés soumis à chaque relecteur (0 : aucun)")
     p.add_argument("--sans-relecture", action="store_true",
                    help="ne pas faire relire les textes de chaque modèle (appel principal)")
     args = p.parse_args()
     SEUIL_DOUBLON = args.seuil_doublon
+    w.EXTRAIT_CHARS = args.extrait   # extraits longs, comme le worker en mode openrouter
 
     reference = args.reference or (w.MODEL if args.etape == "principal" else w.TRI_MODEL)
     claude = reference not in ("historique", "aucun")
@@ -372,21 +469,27 @@ def main() -> int:
                 time.sleep(args.pause)
 
     # Relecture, comme dans le worker : les textes de chaque modèle relus par un autre modèle gratuit retenu
+    acceptes: list[dict] = []   # textes acceptés, matière des pièges
+    relecteurs: list[str] = []
     if args.etape == "principal" and not args.sans_relecture:
         etats = w.etat_preferes(list(dict.fromkeys(w.PREFERES_PRINCIPAL + w.PREFERES_TRI)))
         relecteurs = [m for m, raison in etats.items() if raison is None]
         if not relecteurs or not os.environ.get("OPENROUTER_API_KEY"):
             w.log("Relecture impossible : aucun modèle de PREFERES_* disponible ou pas de clé OpenRouter.")
+            relecteurs = []
         for modele, rs in reponses.items():
             for r, pr in zip(rs, prompts):
-                if not r["ok"] or not relecteurs or not os.environ.get("OPENROUTER_API_KEY"):
+                if not r["ok"] or not relecteurs:
                     continue
                 groupes = w.build_groups(r["data"]["groups"], pr["articles"], histoires)
+                items = w.elements_a_verifier(groupes, threads)
                 try:
                     _, stats = w.verifier_textes(
                         groupes, pr["articles"], threads, modele, fournisseur="openrouter",
                         modeles=[m for m in relecteurs if not w._meme_modele(m, modele)] or relecteurs)
                     r["verif"] = stats
+                    refuses = {x["texte"] for x in stats["refus"]}
+                    acceptes += [it for it in items if it["texte"][:300] not in refuses]
                 except Exception as e:   # noté dans le rapport
                     r["verif"] = {"erreur": f"{type(e).__name__} : {str(e)[:200]}"}
                 time.sleep(args.pause)
@@ -410,6 +513,8 @@ def main() -> int:
         proches = doublons_probables(nouvelles, threads)
         mesures = [mesurer_principal(m, rs, prompts, refs, histoires, proches) for m, rs in reponses.items()]
         rapport = rapport_principal(mesures, libelle, prompts)
+        if args.pieges and acceptes and relecteurs:
+            rapport += "\n\n" + rapport_pieges(tester_pieges(acceptes, relecteurs, args.pieges, args.pause))
     else:
         if claude:
             refs = [{i for i in r["data"]["ecarter"] if isinstance(i, int)} if r["ok"] else None for r in ref_res]

@@ -137,6 +137,11 @@ MAX_TOKENS_OPENROUTER = {"principal": 64000, "tri": 32000, "verification": 32000
 # Vérification des textes avant publication (nouvelles histoires, nouveaux titres, évolutions), relus par un autre
 # modèle que celui qui les a rédigés : auto (défaut) = en mode openrouter seulement ; 1 = toujours ; 0 = jamais
 VERIFICATION = (os.environ.get("VERIFICATION") or "auto").strip().lower()
+# Température des appels OpenRouter : 0 par défaut (rédaction la plus collée aux sources) ; « aucune » = valeur du modèle
+OPENROUTER_TEMPERATURE = (os.environ.get("OPENROUTER_TEMPERATURE") or "0").strip()
+if OPENROUTER_TEMPERATURE.lower() in ("aucune", "none"):
+    OPENROUTER_TEMPERATURE = ""
+EXTRAIT_CHARS = int(os.environ.get("EXTRAIT_CHARS") or 0)   # 0 = automatique, voir taille_extrait()
 MODELES_OPENROUTER: dict[str, list[str]] = {"principal": [], "tri": []}   # rempli par preparer_openrouter()
 
 
@@ -252,11 +257,18 @@ DEBUT_PHRASE = re.compile(r"[.!?»…]\s+(?=[A-ZÀ-ÖØ-Ý«\"“])")
 ARCHIVE_JOURS = 60   # adresse datée (…/2019/07/…) de plus de 60 jours : page d'archive recrawlée, ignorée
 
 
-def extrait(clean: str) -> str:
-    """Extrait envoyé à Claude, pris dans les SNIPPET_CHARS premiers caractères du texte : sans mentions de
+def taille_extrait() -> int:
+    """Longueur des extraits envoyés à l'appel principal et à la relecture : EXTRAIT_CHARS, sinon 700 caractères en
+    mode openrouter (plus de matière, moins de trous comblés par le modèle) et SNIPPET_CHARS en mode anthropic.
+    Seuls SNIPPET_CHARS caractères sont stockés en base, quel que soit ce réglage."""
+    return EXTRAIT_CHARS or (700 if LLM_PROVIDER == "openrouter" else SNIPPET_CHARS)
+
+
+def extrait(clean: str, n: int = SNIPPET_CHARS) -> str:
+    """Extrait pris dans les n premiers caractères du texte (SNIPPET_CHARS : extrait stocké) : sans mentions de
     service, et sans le bout de phrase initial (le texte reconstitué commence souvent au milieu d'une phrase :
     on repart du début de la phrase suivante s'il est dans les 120 premiers caractères)."""
-    s = re.sub(r"\s+", " ", SERVICE.sub(" ", clean[:SNIPPET_CHARS])).strip()
+    s = re.sub(r"\s+", " ", SERVICE.sub(" ", clean[:n])).strip()
     if s and not re.match(r"[A-ZÀ-ÖØ-Ý«\"“]", s):
         m = DEBUT_PHRASE.search(s[:120])
         if m:
@@ -298,6 +310,7 @@ def load_rows(paths: list[Path]) -> list[dict]:
             "domain": domain_of(url).split(":")[0],
             "title_guess": title_from_slug(slug),
             "snippet": extrait(clean),
+            "_extrait": extrait(clean, taille_extrait()),   # envoyé aux modèles, jamais stocké
             "observed_at": date,
             "_slug": slug,
             # empreinte du texte : regroupe les reprises dans le passage et, enregistrée en base, d'un passage à l'autre
@@ -491,6 +504,37 @@ SCHEMA = {
 }
 
 
+# Garde-fous de rédaction, ajoutés au prompt et au schéma quand la relecture est active (mode openrouter par défaut ;
+# en mode anthropic, SYSTEM et SCHEMA restent tels quels) : prudence sur les sujets sensibles, et preuve recopiée
+# mot pour mot dans un extrait, que le worker vérifie lui-même avant toute relecture.
+SYSTEM_GARDE_FOUS = """
+
+8. Prudence sur les sujets sensibles (justice, crimes et faits divers, violences sexuelles, mineurs, terrorisme, guerres et attentats, santé, religion, élections, rumeurs ou accusations visant des personnes) :
+   - présomption d'innocence : une personne soupçonnée, interpellée, mise en examen, poursuivie ou jugée n'est pas « coupable » tant qu'elle n'a pas été condamnée ; reprends exactement le stade de la procédure et le sens du verdict donnés par les extraits ;
+   - attribue ce qui n'est pas établi (« selon la police », « d'après le ministère », « affirme X ») et garde le conditionnel des extraits ; un bilan chiffré se donne avec sa source ;
+   - ne présente jamais une rumeur, une accusation non prouvée ou une fausse information comme un fait : dis que c'est une rumeur ou une accusation, ou n'en parle pas ;
+   - ne nomme ni un mineur ni une victime de violences sexuelles ; aucun détail macabre ou complaisant ;
+   - dans le doute, écris moins : mieux vaut pas d'évolution qu'une évolution inexacte ou imprudente.
+9. Preuve : pour chaque groupe dont tu écris un texte (nouvelle histoire, nouveau titre ou évolution), recopie dans preuve, MOT POUR MOT, un passage de 20 à 200 caractères pris dans le début de texte d'un des nouveaux articles du groupe, qui appuie le fait principal de ton texte. Ne le reformule pas, ne le corrige pas, ne le complète pas. Si aucun passage n'appuie ton texte, n'écris pas ce texte (évolution ou titre vides ; pas de nouvelle histoire). Pour un simple rattachement sans texte, preuve est une chaîne vide."""
+
+
+def garde_fous_actifs() -> bool:
+    return verification_active()
+
+
+def system_principal(garde_fous: bool | None = None) -> str:
+    return SYSTEM + (SYSTEM_GARDE_FOUS if (garde_fous_actifs() if garde_fous is None else garde_fous) else "")
+
+
+def schema_principal(garde_fous: bool | None = None) -> dict:
+    if not (garde_fous_actifs() if garde_fous is None else garde_fous):
+        return SCHEMA
+    groupe = SCHEMA["properties"]["groups"]["items"]
+    return {**SCHEMA, "properties": {"groups": {**SCHEMA["properties"]["groups"], "items": {
+        **groupe, "properties": {**groupe["properties"], "preuve": {"type": "string"}},
+        "required": groupe["required"] + ["preuve"]}}}}
+
+
 def thread_line(t: dict) -> str:
     tags = f" [sujets : {', '.join(t['tags'])}]" if t.get("tags") else ""
     line = f"[#{t['id']}] ({t['category']}){tags} {t['title']} — {t['summary']}"
@@ -545,10 +589,17 @@ def journal_depuis(etat: dict, threads: list[dict], quand: dt.datetime) -> tuple
     return f"JOURNAL DU {quand:%d/%m/%Y %H:%M} UTC :\n" + "\n".join(lignes), etat
 
 
+def texte_extrait(a: dict) -> str:
+    """Extrait envoyé à l'appel principal et à la relecture : long en mode openrouter (voir taille_extrait),
+    identique à l'extrait stocké sinon."""
+    return a.get("_extrait") or a["snippet"]
+
+
 def articles_texte(articles: list[dict], probe_of: dict[int, int] | None = None,
-                   deja_vus: dict[int, int] | None = None) -> str:
+                   deja_vus: dict[int, int] | None = None, court: bool = False) -> str:
     """probe_of : index dans `articles` → histoire à laquelle l'article est déjà rattaché.
-    deja_vus : index → nombre de parutions antérieures d'un texte écarté jusqu'ici, devenu très repris."""
+    deja_vus : index → nombre de parutions antérieures d'un texte écarté jusqu'ici, devenu très repris.
+    court : extraits stockés (SNIPPET_CHARS), pour le tri, au lieu des extraits longs."""
     probe_of, deja_vus = probe_of or {}, deja_vus or {}
     lines = []
     for i, a in enumerate(articles):
@@ -557,7 +608,7 @@ def articles_texte(articles: list[dict], probe_of: dict[int, int] | None = None,
             extra += f" (même texte déjà paru {deja_vus[i]} fois, écarté jusqu'ici)"
         if i in probe_of:
             extra += f" (déjà rattaché à #{probe_of[i]} : indique seulement s'il apporte un fait nouveau)"
-        lines.append(f"[{i}] {a['domain']}{extra} | {a['title_guess']} | {a['snippet']}")
+        lines.append(f"[{i}] {a['domain']}{extra} | {a['title_guess']} | {a['snippet'] if court else texte_extrait(a)}")
     return "NOUVEAUX ARTICLES :\n" + "\n".join(lines)
 
 
@@ -718,7 +769,7 @@ def _attente(retry_after: str | None, defaut: float) -> float:
 
 
 def parametres_sortie(purpose: str, modeles: list[str]) -> dict:
-    """max_tokens et, s'il y a lieu, effort de raisonnement d'un appel OpenRouter.
+    """max_tokens et, s'il y a lieu, effort de raisonnement et température d'un appel OpenRouter.
     max_tokens : MAX_TOKENS_OPENROUTER, plafonné au maximum de sortie du modèle le plus limité de la liste.
     reasoning : seulement si tous les modèles de la liste acceptent le paramètre (avec require_parameters, un
     modèle qui ne l'accepterait pas serait écarté de la requête). Catalogue indisponible : ni plafond ni effort."""
@@ -729,9 +780,14 @@ def parametres_sortie(purpose: str, modeles: list[str]) -> dict:
     fiches = [catalogue.get(m) for m in modeles]
     plafonds = [(f.get("top_provider") or {}).get("max_completion_tokens") for f in fiches if f]
     out = {"max_tokens": min([MAX_TOKENS_OPENROUTER.get(purpose, 16000)] + [p for p in plafonds if p])}
+    def tous(parametre: str) -> bool:
+        return all(f and parametre in (f.get("supported_parameters") or []) for f in fiches)
+
     effort = OPENROUTER_EFFORT.get(purpose)
-    if effort and all(f and "reasoning" in (f.get("supported_parameters") or []) for f in fiches):
+    if effort and tous("reasoning"):
         out["reasoning"] = {"effort": effort}
+    if OPENROUTER_TEMPERATURE and tous("temperature"):
+        out["temperature"] = float(OPENROUTER_TEMPERATURE)
     return out
 
 
@@ -958,7 +1014,7 @@ def preparer_openrouter() -> None:
 
 def ask_claude(content: list[dict], valider=None) -> tuple[list[dict], dict]:
     """Appel principal (Claude ou, en mode openrouter, modèles gratuits) : groupes d'articles."""
-    data, usage = ask_llm(SYSTEM, content, SCHEMA, "principal", valider=valider)
+    data, usage = ask_llm(system_principal(), content, schema_principal(), "principal", valider=valider)
     return data["groups"], usage
 
 
@@ -985,7 +1041,7 @@ SCHEMA_TRI = {
 
 def prompt_tri(articles: list[dict], threads: list[dict]) -> str:
     suivies = "\n".join(f"- {t['title']}" for t in sorted(threads, key=lambda t: t["id"])) or "(aucune)"
-    return f"HISTOIRES DÉJÀ SUIVIES :\n{suivies}\n\n{articles_texte(articles)}"
+    return f"HISTOIRES DÉJÀ SUIVIES :\n{suivies}\n\n{articles_texte(articles, court=True)}"
 
 
 def trier(articles: list[dict], threads: list[dict]) -> tuple[set[int], dict]:
@@ -1024,8 +1080,13 @@ Pour chaque élément, dis s'il est fidèle aux sources :
 - fidele = true seulement si chaque fait du texte proposé (événement, sens d'une décision ou d'un verdict, personnes, lieux, chiffres, dates) figure dans les sources ou, pour une histoire déjà suivie, dans sa présentation ;
 - fidele = false si le texte contredit les sources ou l'histoire (par exemple condamné au lieu d'acquitté, hausse au lieu de baisse, mauvaise personne ou mauvais lieu), s'il ajoute un fait ou un chiffre absent des sources, ou s'il présente une hypothèse ou une rumeur comme un fait établi ;
 - une reformulation, un résumé ou un arrondi fidèle est accepté ; le style et le choix des faits retenus ne sont pas jugés.
-Des « chiffres absents des sources » sont parfois signalés : vérifie s'ils sont justifiés (calcul évident, écriture en lettres) ou inventés.
-Dans le doute, fidele = false. probleme : en une phrase, ce qui est faux ou non appuyé (chaîne vide si l'élément est fidèle).
+Des « chiffres absents des sources » sont parfois signalés : vérifie s'ils sont justifiés (calcul évident, écriture en lettres) ou inventés. Une « citation du rédacteur » est parfois donnée : elle figure bien dans les sources, mais vérifie que le texte proposé dit la même chose qu'elle.
+
+Dis aussi s'il est prudent, même s'il est fidèle :
+- prudent = false s'il présente comme coupable une personne seulement soupçonnée, interpellée, mise en examen, poursuivie ou jugée sans condamnation, ou s'il se trompe sur le stade de la procédure ;
+- prudent = false s'il reprend une rumeur, une accusation non prouvée ou l'affirmation d'une partie (police, armée, gouvernement, plaignant) sans l'attribuer, ou s'il retire le conditionnel des sources ;
+- prudent = false s'il nomme un mineur ou une victime de violences sexuelles, ou s'il contient un détail macabre ou complaisant.
+Dans le doute, fidele = false ou prudent = false. probleme : en une phrase, ce qui est faux, non appuyé ou imprudent (chaîne vide si l'élément est fidèle et prudent).
 Réponds pour chaque élément, avec son numéro."""
 
 SCHEMA_VERIF = {
@@ -1035,8 +1096,9 @@ SCHEMA_VERIF = {
             "type": "array",
             "items": {
                 "type": "object",
-                "properties": {"id": {"type": "integer"}, "fidele": {"type": "boolean"}, "probleme": {"type": "string"}},
-                "required": ["id", "fidele", "probleme"],
+                "properties": {"id": {"type": "integer"}, "fidele": {"type": "boolean"},
+                               "prudent": {"type": "boolean"}, "probleme": {"type": "string"}},
+                "required": ["id", "fidele", "prudent", "probleme"],
                 "additionalProperties": False,
             },
         }
@@ -1068,7 +1130,7 @@ def elements_a_verifier(groups: list[dict], threads: list[dict]) -> list[dict]:
     items = []
     for gi, g in enumerate(groups):
         sources = [m["_a"] for m in g["members"]][:6]
-        base = {"g": gi, "sources": sources}
+        base = {"g": gi, "sources": sources, "preuve": g.get("_preuve")}   # preuve : None si pas de garde-fous
         if not g["thread_id"]:
             items.append({**base, "champ": "nouvelle", "texte": f"{g['title']} — {g['summary']}", "contexte": ""})
             continue
@@ -1088,18 +1150,37 @@ def texte_verification(items: list[dict]) -> str:
                 "evolution": "ÉVOLUTION D'UNE HISTOIRE SUIVIE"}
     blocs = []
     for k, it in enumerate(items):
-        sources_txt = " ".join(f"{a['title_guess']} {a['snippet']}" for a in it["sources"])
+        sources_txt = " ".join(f"{a['title_guess']} {texte_extrait(a)}" for a in it["sources"])
         absents = sorted(chiffres(it["texte"]) - chiffres(sources_txt + " " + it["contexte"]))
         lignes = [f"ÉLÉMENT [{k}] — {libelles[it['champ']]}"]
         if it["contexte"]:
             lignes.append(f"Histoire suivie : {it['contexte']}")
         lignes.append(f"Texte proposé : {it['texte']}")
+        if it.get("preuve"):
+            lignes.append(f"Citation du rédacteur : « {it['preuve']} »")
         if absents:
             lignes.append(f"Chiffres absents des sources : {', '.join(absents)}")
         lignes.append("Sources :")
-        lignes += [f"- {a['domain']} | {a['title_guess']} | {a['snippet']}" for a in it["sources"]]
+        lignes += [f"- {a['domain']} | {a['title_guess']} | {texte_extrait(a)}" for a in it["sources"]]
         blocs.append("\n".join(lignes))
     return "\n\n".join(blocs)
+
+
+def _normaliser(s: str) -> str:
+    s = unicodedata.normalize("NFKC", s or "").lower()
+    for avant, apres in (("’", "'"), ("‘", "'"), ("`", "'"), ("«", '"'), ("»", '"'), ("“", '"'), ("”", '"'),
+                         ("–", "-"), ("—", "-")):
+        s = s.replace(avant, apres)
+    return re.sub(r"\s+", " ", s).strip(" .,;:!?\"'")
+
+
+def citation_trouvee(preuve: str, sources: list[dict]) -> bool:
+    """La preuve figure-t-elle mot pour mot dans les extraits (ou titres) des sources ? Typographie normalisée
+    (apostrophes, guillemets, espaces, casse) ; « … » sépare des morceaux, qui doivent tous y figurer.
+    Au moins 20 caractères en tout."""
+    texte = _normaliser(" ".join(f"{a['title_guess']} {texte_extrait(a)} {a['snippet']}" for a in sources))
+    morceaux = [m for m in (_normaliser(p) for p in re.split(r"\[?…\]?|\.\.\.", preuve or "")) if m]
+    return sum(len(m) for m in morceaux) >= 20 and all(m in texte for m in morceaux)
 
 
 def verifier_verdicts(data: dict, n: int) -> None:
@@ -1123,28 +1204,42 @@ def modeles_verification(auteur: str) -> list[str] | None:
 def verifier_textes(groups: list[dict], articles: list[dict], threads: list[dict], auteur: str,
                     ignored: set[int] | None = None, *, modeles: list[str] | None = None,
                     fournisseur: str | None = None) -> tuple[list[dict], dict]:
-    """Relit les textes des groupes (voir plus haut) et retire ceux jugés infidèles.
+    """Relit les textes des groupes (voir plus haut) et retire ceux jugés infidèles ou imprudents.
+    Avec les garde-fous (groupes porteurs d'une preuve), un texte dont la preuve manque ou ne figure pas mot pour mot
+    dans ses extraits est refusé d'office, sans relecture.
     `articles` : articles envoyés à l'appel principal ; `ignored` reçoit ceux d'une nouvelle histoire refusée.
-    Retourne (groupes conservés, relevé : nombre d'éléments relus, refusés, consommation, modèle, refus)."""
+    Retourne (groupes conservés, relevé : éléments relus, refusés, dont sans preuve valable, consommation, modèle,
+    refus)."""
     items = elements_a_verifier(groups, threads)
-    stats = {"verif_elements": len(items), "verif_rejets": 0, "verif_input_tokens": 0, "verif_output_tokens": 0,
-             "verif_modele": "", "refus": []}
+    stats = {"verif_elements": len(items), "verif_rejets": 0, "verif_rejets_citation": 0, "verif_input_tokens": 0,
+             "verif_output_tokens": 0, "verif_modele": "", "refus": []}
     if not items:
         return groups, stats
-    data, u = ask_llm(SYSTEM_VERIF, texte_verification(items), SCHEMA_VERIF, "verification",
-                      fournisseur=fournisseur, modeles=modeles or modeles_verification(auteur),
-                      valider=lambda d: verifier_verdicts(d, len(items)))
-    stats.update(verif_input_tokens=u.get("input_tokens", 0), verif_output_tokens=u.get("output_tokens", 0),
-                 verif_modele=u.get("model", ""))
-    verdicts = {v["id"]: v for v in data["verdicts"]}
-    refusees = set()
+    problemes: dict[int, str] = {}
     for k, it in enumerate(items):
-        v = verdicts.get(k) or {"fidele": False, "probleme": "pas de verdict"}
-        if v["fidele"] is True:
-            continue
+        if it["preuve"] is not None and not citation_trouvee(it["preuve"], it["sources"]):
+            problemes[k] = ("pas de citation" if not it["preuve"]
+                            else f"citation introuvable dans les extraits : « {it['preuve'][:150]} »")
+    stats["verif_rejets_citation"] = len(problemes)
+    a_relire = [k for k in range(len(items)) if k not in problemes]
+    if a_relire:
+        sous = [items[k] for k in a_relire]
+        data, u = ask_llm(SYSTEM_VERIF, texte_verification(sous), SCHEMA_VERIF, "verification",
+                          fournisseur=fournisseur, modeles=modeles or modeles_verification(auteur),
+                          valider=lambda d: verifier_verdicts(d, len(sous)))
+        stats.update(verif_input_tokens=u.get("input_tokens", 0), verif_output_tokens=u.get("output_tokens", 0),
+                     verif_modele=u.get("model", ""))
+        verdicts = {v["id"]: v for v in data["verdicts"]}
+        for j, k in enumerate(a_relire):
+            v = verdicts.get(j) or {"fidele": False, "prudent": False, "probleme": "pas de verdict"}
+            if v.get("fidele") is not True or v.get("prudent") is not True:
+                problemes[k] = (v.get("probleme") or "").strip() or ("imprudent" if v.get("fidele") else "infidèle")
+    refusees = set()
+    for k in sorted(problemes):
+        it, probleme = items[k], problemes[k]
         stats["verif_rejets"] += 1
-        stats["refus"].append({"champ": it["champ"], "texte": it["texte"][:300], "probleme": v["probleme"][:300]})
-        log(f"  ✗ {it['champ']} refusé à la relecture ({v['probleme'][:200]}) : {it['texte'][:160]}")
+        stats["refus"].append({"champ": it["champ"], "texte": it["texte"][:300], "probleme": probleme[:300]})
+        log(f"  ✗ {it['champ']} refusé à la relecture ({probleme[:200]}) : {it['texte'][:160]}")
         g = groups[it["g"]]
         if it["champ"] == "nouvelle":
             refusees.add(it["g"])
@@ -1157,6 +1252,152 @@ def verifier_textes(groups: list[dict], articles: list[dict], threads: list[dict
         ignored.update(index[id(m["_a"])] for gi in refusees for m in groups[gi]["members"]
                        if not m["mirror"] and id(m["_a"]) in index)
     return [g for gi, g in enumerate(groups) if gi not in refusees], stats
+
+
+# --------------------------------------------------------------------------- Garde-fou anti-doublon
+# Avant toute relecture, chaque nouvelle histoire proposée est comparée (embeddings du worker) aux histoires suivies ;
+# si l'une lui ressemble, un AUTRE modèle que l'auteur dit s'il s'agit du même événement. Si oui, ses articles sont
+# rattachés à l'histoire existante (sans texte : ni résumé ni évolution à publier) au lieu de créer un doublon.
+# En cas d'échec de cette vérification, rien n'est fusionné : la nouvelle histoire suit la relecture normale.
+DOUBLONS = (os.environ.get("DOUBLONS") or "auto").strip().lower()   # auto = comme VERIFICATION ; 1 ; 0
+DOUBLON_SIM = float(os.environ.get("DOUBLON_SIM") or AUTO_ATTACH)    # ressemblance histoire ↔ histoire à soumettre
+DOUBLON_CANDIDATS = 3
+
+SYSTEM_DOUBLON = """Tu évites les doublons sur un site qui suit les histoires dont la presse francophone parle le plus. Pour chaque NOUVELLE HISTOIRE proposée, on te donne les histoires déjà suivies qui lui ressemblent le plus.
+
+Si la nouvelle histoire traite du même événement précis qu'une de ces histoires, ou de sa suite directe (nouveau bilan, réaction, décision dans la même affaire), réponds l'identifiant de cette histoire. Sinon, réponds 0.
+Un même thème général (même pays, même dossier, même personne) ne suffit pas : il faut le même événement. Dans le doute, réponds 0.
+Réponds pour chaque nouvelle histoire, avec son numéro."""
+
+SCHEMA_DOUBLON = {
+    "type": "object",
+    "properties": {
+        "reponses": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}, "histoire": {"type": "integer"}},
+                "required": ["id", "histoire"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["reponses"],
+    "additionalProperties": False,
+}
+
+
+def doublons_actifs() -> bool:
+    if DOUBLONS in ("1", "oui", "true"):
+        return True
+    if DOUBLONS in ("0", "non", "false"):
+        return False
+    return verification_active()
+
+
+def candidats_doublons(groups: list[dict], threads: list[dict], seuil: float | None = None) -> dict[int, list]:
+    """{indice du groupe : [(histoire, similarité)…]} pour chaque nouvelle histoire qui ressemble à des histoires
+    suivies (DOUBLON_CANDIDATS au plus, similarité ≥ seuil)."""
+    seuil = DOUBLON_SIM if seuil is None else seuil
+    nouvelles = [gi for gi, g in enumerate(groups) if not g["thread_id"]]
+    if not nouvelles or not threads:
+        return {}
+    N = embed([f"{groups[gi]['title']}. {groups[gi]['summary']}" for gi in nouvelles])
+    T = embed([f"{t['title']}. {t['summary']}" for t in threads])
+    S = N @ T.T
+    out = {}
+    for r, gi in enumerate(nouvelles):
+        proches = [(threads[j], float(S[r, j])) for j in np.argsort(-S[r])[:DOUBLON_CANDIDATS] if S[r, j] >= seuil]
+        if proches:
+            out[gi] = proches
+    return out
+
+
+def fusionner_doublons(groups: list[dict], threads: list[dict], auteur: str, *, modeles: list[str] | None = None,
+                       fournisseur: str | None = None) -> tuple[list[dict], dict]:
+    """Rattache à une histoire suivie les nouvelles histoires qui en sont des doublons (voir plus haut).
+    Retourne (groupes, relevé : candidats soumis, fusionnés, modèle, consommation, fusions)."""
+    stats = {"doublons_candidats": 0, "doublons_fusionnes": 0, "doublons_modele": "",
+             "doublons_input_tokens": 0, "doublons_output_tokens": 0, "fusions": []}
+    candidats = list(candidats_doublons(groups, threads).items())
+    stats["doublons_candidats"] = len(candidats)
+    if not candidats:
+        return groups, stats
+    blocs = []
+    for k, (gi, proches) in enumerate(candidats):
+        g = groups[gi]
+        blocs.append(f"NOUVELLE HISTOIRE [{k}] : {g['title']} — {g['summary']}\nHistoires suivies proches :\n"
+                     + "\n".join(f"- #{t['id']} ({t['category']}) {t['title']} — {t['summary']}" for t, _ in proches))
+    permis = [{t["id"] for t, _ in proches} | {0} for _, proches in candidats]
+
+    def valider(d: dict) -> None:
+        vus = {r["id"]: r["histoire"] for r in d["reponses"]}
+        if sorted(vus) != list(range(len(candidats))):
+            raise ValueError(f"réponses pour {sorted(vus)[:10]} au lieu de 0 à {len(candidats) - 1}")
+        hors = [k for k, h in vus.items() if h not in permis[k]]
+        if hors:
+            raise ValueError(f"histoire hors des candidates pour {hors[:5]}")
+
+    try:
+        data, u = ask_llm(SYSTEM_DOUBLON, "\n\n".join(blocs), SCHEMA_DOUBLON, "verification", fournisseur=fournisseur,
+                          modeles=modeles or modeles_verification(auteur), valider=valider)
+    except Exception as e:   # pas de fusion : la nouvelle histoire suit la relecture normale
+        log(f"  ! vérification des doublons impossible ({str(e)[:200]}) : aucune fusion")
+        return groups, stats
+    stats.update(doublons_modele=u.get("model", ""), doublons_input_tokens=u.get("input_tokens", 0),
+                 doublons_output_tokens=u.get("output_tokens", 0))
+    reponses = {r["id"]: r["histoire"] for r in data["reponses"]}
+    for k, (gi, proches) in enumerate(candidats):
+        tid = reponses.get(k, 0)
+        if not tid or tid not in permis[k]:
+            continue
+        t = next(t for t, _ in proches if t["id"] == tid)
+        g = groups[gi]
+        log(f"  ⇄ doublon : « {g['title'][:90]} » rattachée à #{tid} « {t['title'][:90]} »")
+        stats["fusions"].append({"titre": g["title"][:200], "histoire": tid})
+        g.update(thread_id=tid, title="", summary="", update="", category=t["category"], tags=[])
+        stats["doublons_fusionnes"] += 1
+    return groups, stats
+
+
+SOURCES_MAX = 5   # sources affichées par texte : [1] à [5]
+
+
+def sources_des_textes(groups: list[dict], threads: list[dict]) -> list[dict]:
+    """Pour chaque texte publié (résumé d'une nouvelle histoire, nouveau titre, évolution), ses articles sources dans
+    l'ordre d'affichage : l'article qui contient la preuve d'abord, puis les autres articles du groupe, les reprises
+    en dernier ; SOURCES_MAX au plus. À calculer avant merge_auto (les articles rattachés automatiquement n'ont pas
+    servi à rédiger le texte). `_g` : groupe d'origine, retiré avant l'envoi (voir textes_publies)."""
+    titres = {t["id"]: t["title"] for t in threads}
+    out = []
+    for g in groups:
+        champs = []
+        if not g["thread_id"]:
+            champs.append(("resume", g["summary"]))
+        else:
+            if g["title"] and g["title"] != titres.get(g["thread_id"]):
+                champs.append(("titre", g["title"]))
+            if g["update"]:
+                champs.append(("evolution", g["update"]))
+        if not champs:
+            continue
+        membres = [m for m in g["members"] if not m["mirror"]] + [m for m in g["members"] if m["mirror"]]
+        if g.get("_preuve"):
+            # tri stable : articles originaux avant les reprises, et parmi eux celui qui contient la preuve d'abord
+            membres.sort(key=lambda m: (m["mirror"], not citation_trouvee(g["_preuve"], [m["_a"]])))
+        urls = list(dict.fromkeys(m["url"] for m in membres))[:SOURCES_MAX]
+        if not urls:
+            continue
+        out += [{"champ": c, "texte": texte, "membre": urls[0], "sources": urls, "_g": g} for c, texte in champs]
+    return out
+
+
+def textes_publies(textes: list[dict], groups: list[dict]) -> list[dict]:
+    """Textes dont le groupe est toujours publié après merge_auto (un groupe vidé par les rattachements automatiques
+    disparaît) et dont l'article repère y figure encore."""
+    gardes = {id(g): {m["url"] for m in g["members"]} for g in groups}
+    return [{k: v for k, v in t.items() if k != "_g"} for t in textes
+            if t["membre"] in gardes.get(id(t["_g"]), set())]
 
 
 def clean_tags(tags: list[str]) -> list[str]:
@@ -1199,6 +1440,7 @@ def build_groups(raw: list[dict], articles: list[dict], known_ids: set[int],
             "category": g["category"],
             "tags": clean_tags(g.get("tags") or []),
             "members": members,
+            **({"_preuve": str(g["preuve"]).strip()} if "preuve" in g else {}),   # vérifiée, jamais stockée
         })
     return groups
 
@@ -1504,6 +1746,12 @@ def main() -> int:
 
     ignored: set[int] = set()
     groups = build_groups(raw, prompt_articles, known_ids, ignored)
+    doublons: dict = {}
+    if raw and doublons_actifs():   # avant la relecture : une histoire fusionnée n'a plus de texte à relire
+        groups, doublons = fusionner_doublons(groups, threads, usage["model"])
+        if doublons["doublons_candidats"]:
+            log(f"Doublons : {doublons['doublons_fusionnes']}/{doublons['doublons_candidats']} nouvelle(s) histoire(s) "
+                f"rattachée(s) à une histoire suivie ({doublons['doublons_modele'] or 'pas de réponse'})")
     verif: dict = {}
     if raw and verification_active():
         try:
@@ -1514,13 +1762,15 @@ def main() -> int:
                                                     "model": usage["model"], "groups": []}})
             raise
         if verif["verif_elements"]:
-            log(f"Relecture par {verif['verif_modele']} : {verif['verif_rejets']}/{verif['verif_elements']} "
-                f"texte(s) refusé(s)")
+            log(f"Relecture par {verif['verif_modele'] or '(aucun appel)'} : {verif['verif_rejets']}/"
+                f"{verif['verif_elements']} texte(s) refusé(s), dont {verif['verif_rejets_citation']} sans preuve valable")
+    textes = sources_des_textes(groups, threads)   # avant les rattachements automatiques
     groups = merge_auto(groups, routing["auto"], articles, threads, routing["reprises"])
+    textes = textes_publies(textes, groups)
     payload = {
         **base, **usage, "status": "ok",
         "articles": [public_fields(m["_a"]) for g in groups for m in g["members"]],
-        "groups": [{**{k: v for k, v in g.items() if k != "auto"},
+        "groups": [{**{k: v for k, v in g.items() if k != "auto" and not k.startswith("_")},
                     "members": [{"url": m["url"], "mirror": m["mirror"]} for m in g["members"]]}
                    for g in groups],
     }
@@ -1555,6 +1805,8 @@ def main() -> int:
             "cache": bool(manif and manif["cache"]) and LLM_PROVIDER == "anthropic",
             "gardes": sum(1 for g in groups for m in g["members"] if not m["mirror"]),
             **{k: v for k, v in verif.items() if k != "refus"},
+            **{k: v for k, v in doublons.items() if k != "fusions"},
+            **({"doublons_fusions": doublons["fusions"][:10]} if doublons.get("fusions") else {}),
             **({"verif_refus": verif["refus"][:10]} if verif.get("refus") else {}),
         },
         "empreintes": [{"u": m["url"], "e": m["_fp"], "s": m["_slug"], "d": m["domain"], "a": flag}
@@ -1573,6 +1825,12 @@ def main() -> int:
             break
         except (RuntimeError, httpx.HTTPError) as e:   # relevé déjà enregistré : on perd au pire empreintes et cache
             log(f"Empreintes et manifeste non enregistrés (essai {essai}) : {str(e)[:300]}")
+    if textes:   # sources des textes publiés, pour les renvois [1], [2]… du site
+        try:
+            n = rpc(http, "news_sources_textes", {"payload": {"run_id": run_id, "textes": textes}})
+            log(f"Sources : {n} renvoi(s) enregistré(s) pour {len(textes)} texte(s)")
+        except (RuntimeError, httpx.HTTPError) as e:   # base pas encore migrée : textes publiés sans renvois
+            log(f"Sources des textes non enregistrées : {str(e)[:300]}")
 
     titles = {t["id"]: t["title"] for t in threads}
     n_new = sum(1 for g in groups if not g["thread_id"])
