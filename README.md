@@ -56,6 +56,7 @@ variante `:free` à prix nul en entrée et en sortie, compatibles avec la sortie
 python tools/compare_models.py --n 4                              # tous les modèles gratuits utilisables, référence CLAUDE_MODEL
 python tools/compare_models.py --reference historique             # référence gratuite : décisions enregistrées en production
 python tools/compare_models.py --etape tri --modeles a:free,b:free --reference claude-haiku-5-5
+python tools/compare_models.py --reference historique --modeles gratuits,claude-haiku-5-5   # un modèle Claude parmi les candidats
 ```
 
 La référence « historique » ne coûte rien (décisions déjà enregistrées) ; une référence Claude est appelée en direct, donc facturée. Les histoires actives étant celles du moment, celles nées de ces articles figurent déjà dans le manifeste : rattacher y est plus facile que dans un vrai passage, pour tous les modèles. La comparaison vaut entre modèles.
