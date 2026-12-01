@@ -131,8 +131,12 @@ OPENROUTER_TIMEOUT = float(os.environ.get("OPENROUTER_TIMEOUT") or 240)   # seco
 # D'où une large marge (plafonnée au maximum de sortie des modèles appelés) et, pour le tri, un raisonnement court.
 # Effort de raisonnement (low, medium, high…) : envoyé seulement si tous les modèles appelés l'acceptent ; vide = rien.
 OPENROUTER_EFFORT = {"principal": os.environ.get("OPENROUTER_EFFORT") or "",
-                     "tri": os.environ.get("OPENROUTER_EFFORT_TRI") or "low"}
-MAX_TOKENS_OPENROUTER = {"principal": 64000, "tri": 32000}
+                     "tri": os.environ.get("OPENROUTER_EFFORT_TRI") or "low",
+                     "verification": os.environ.get("OPENROUTER_EFFORT_VERIF") or "medium"}
+MAX_TOKENS_OPENROUTER = {"principal": 64000, "tri": 32000, "verification": 32000}
+# Vérification des textes avant publication (nouvelles histoires, nouveaux titres, évolutions), relus par un autre
+# modèle que celui qui les a rédigés : auto (défaut) = en mode openrouter seulement ; 1 = toujours ; 0 = jamais
+VERIFICATION = (os.environ.get("VERIFICATION") or "auto").strip().lower()
 MODELES_OPENROUTER: dict[str, list[str]] = {"principal": [], "tri": []}   # rempli par preparer_openrouter()
 
 
@@ -611,7 +615,7 @@ def ask_llm(system: str, content: str | list[dict], schema: dict, purpose: str, 
     Réponse inutilisable → ReponseLLMInvalide (qui porte l'usage)."""
     fournisseur = fournisseur or LLM_PROVIDER
     if fournisseur == "anthropic":
-        modele = modeles or (MODEL if purpose == "principal" else TRI_MODEL)
+        modele = modeles or (MODEL if purpose == "principal" or TRI_MODEL == "aucun" else TRI_MODEL)
         return _appel_anthropic(system, content, schema, purpose, modele)
     if fournisseur == "openrouter":
         liste = [modeles] if isinstance(modeles, str) else list(modeles or MODELES_OPENROUTER.get(purpose) or [])
@@ -625,7 +629,7 @@ def ask_llm(system: str, content: str | list[dict], schema: dict, purpose: str, 
 def _appel_anthropic(system: str, content, schema: dict, purpose: str, modele: str) -> tuple[dict, dict]:
     """Appels Claude tels qu'avant l'adaptateur : tri sans repli, appel principal avec repli serveur."""
     client = anthropic.Anthropic()
-    if purpose == "tri":
+    if purpose != "principal":   # tri, vérification : appel court, sans repli
         resp = client.messages.create(
             model=modele,
             max_tokens=8000,
@@ -842,6 +846,8 @@ def ecarts_schema(valeur, schema: dict, chemin: str = "$") -> list[str]:
         return [f"{chemin} : entier attendu"]
     if t == "string" and not isinstance(valeur, str):
         return [f"{chemin} : texte attendu"]
+    if t == "boolean" and not isinstance(valeur, bool):
+        return [f"{chemin} : booléen attendu"]
     if "enum" in schema and valeur not in schema["enum"]:
         return [f"{chemin} : valeur hors liste ({str(valeur)[:40]})"]
     return []
@@ -1003,6 +1009,154 @@ def trier(articles: list[dict], threads: list[dict]) -> tuple[set[int], dict]:
     except Exception as e:   # le tri n'est qu'une économie : en cas d'erreur, le modèle principal voit tout
         log(f"Tri {nom_modele('tri')} indisponible ({str(e)[:300]}) : rien d'écarté.")
         return set(), vide
+
+
+# --------------------------------------------------------------------------- Vérification avant publication
+# Filet de sécurité contre les informations fausses : chaque texte destiné au site (nouvelle histoire, nouveau titre,
+# évolution) est relu, avec les extraits d'où il vient, par un AUTRE modèle que celui qui l'a rédigé. Un texte jugé
+# infidèle n'est pas publié : l'évolution ou le nouveau titre est retiré (l'article reste rattaché à son histoire),
+# la nouvelle histoire n'est pas créée. Si la relecture elle-même échoue, le passage échoue (rien n'est publié,
+# les articles seront relus au passage suivant). Les chiffres absents des extraits sont signalés au relecteur.
+
+SYSTEM_VERIF = """Tu relis, avant publication, des textes rédigés automatiquement par un autre modèle pour un site d'actualité, à partir de débuts d'articles de presse (les SOURCES). Les sources sont reconstituées automatiquement : elles peuvent commencer au milieu d'une phrase ou contenir des répétitions.
+
+Pour chaque élément, dis s'il est fidèle aux sources :
+- fidele = true seulement si chaque fait du texte proposé (événement, sens d'une décision ou d'un verdict, personnes, lieux, chiffres, dates) figure dans les sources ou, pour une histoire déjà suivie, dans sa présentation ;
+- fidele = false si le texte contredit les sources ou l'histoire (par exemple condamné au lieu d'acquitté, hausse au lieu de baisse, mauvaise personne ou mauvais lieu), s'il ajoute un fait ou un chiffre absent des sources, ou s'il présente une hypothèse ou une rumeur comme un fait établi ;
+- une reformulation, un résumé ou un arrondi fidèle est accepté ; le style et le choix des faits retenus ne sont pas jugés.
+Des « chiffres absents des sources » sont parfois signalés : vérifie s'ils sont justifiés (calcul évident, écriture en lettres) ou inventés.
+Dans le doute, fidele = false. probleme : en une phrase, ce qui est faux ou non appuyé (chaîne vide si l'élément est fidèle).
+Réponds pour chaque élément, avec son numéro."""
+
+SCHEMA_VERIF = {
+    "type": "object",
+    "properties": {
+        "verdicts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}, "fidele": {"type": "boolean"}, "probleme": {"type": "string"}},
+                "required": ["id", "fidele", "probleme"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["verdicts"],
+    "additionalProperties": False,
+}
+
+NOMBRE = re.compile(r"\d{1,3}(?:[   ]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?")
+
+
+def chiffres(texte: str) -> set[str]:
+    """Nombres d'un texte, normalisés (« 1 502 » = « 1502 », « 1,38 » = « 1.38 »)."""
+    return {re.sub(r"[   ]", "", n).replace(",", ".") for n in NOMBRE.findall(texte or "")}
+
+
+def verification_active() -> bool:
+    if VERIFICATION in ("1", "oui", "true"):
+        return True
+    if VERIFICATION in ("0", "non", "false"):
+        return False
+    return LLM_PROVIDER == "openrouter"
+
+
+def elements_a_verifier(groups: list[dict], threads: list[dict]) -> list[dict]:
+    """Textes à relire : nouvelle histoire (titre et résumé), nouveau titre et évolution d'une histoire suivie,
+    chacun avec les extraits de ses articles (6 au plus) et, pour une histoire suivie, sa présentation."""
+    fiches = {t["id"]: t for t in threads}
+    items = []
+    for gi, g in enumerate(groups):
+        sources = [m["_a"] for m in g["members"]][:6]
+        base = {"g": gi, "sources": sources}
+        if not g["thread_id"]:
+            items.append({**base, "champ": "nouvelle", "texte": f"{g['title']} — {g['summary']}", "contexte": ""})
+            continue
+        t = fiches.get(g["thread_id"])
+        contexte = (f"« {t['title']} » — {t['summary']}"
+                    + (" Évolutions déjà connues : " + " | ".join(t["updates"]) if t.get("updates") else "")
+                    if t else f"histoire #{g['thread_id']}")
+        if g["title"] and (not t or g["title"] != t["title"]):
+            items.append({**base, "champ": "titre", "texte": g["title"], "contexte": contexte})
+        if g["update"]:
+            items.append({**base, "champ": "evolution", "texte": g["update"], "contexte": contexte})
+    return items
+
+
+def texte_verification(items: list[dict]) -> str:
+    libelles = {"nouvelle": "NOUVELLE HISTOIRE (titre — résumé)", "titre": "NOUVEAU TITRE D'UNE HISTOIRE SUIVIE",
+                "evolution": "ÉVOLUTION D'UNE HISTOIRE SUIVIE"}
+    blocs = []
+    for k, it in enumerate(items):
+        sources_txt = " ".join(f"{a['title_guess']} {a['snippet']}" for a in it["sources"])
+        absents = sorted(chiffres(it["texte"]) - chiffres(sources_txt + " " + it["contexte"]))
+        lignes = [f"ÉLÉMENT [{k}] — {libelles[it['champ']]}"]
+        if it["contexte"]:
+            lignes.append(f"Histoire suivie : {it['contexte']}")
+        lignes.append(f"Texte proposé : {it['texte']}")
+        if absents:
+            lignes.append(f"Chiffres absents des sources : {', '.join(absents)}")
+        lignes.append("Sources :")
+        lignes += [f"- {a['domain']} | {a['title_guess']} | {a['snippet']}" for a in it["sources"]]
+        blocs.append("\n".join(lignes))
+    return "\n\n".join(blocs)
+
+
+def verifier_verdicts(data: dict, n: int) -> None:
+    """Un verdict par élément, ni plus ni moins (sinon la relecture est réessayée par un autre modèle)."""
+    ids = [v["id"] for v in data["verdicts"]]
+    if sorted(set(ids)) != list(range(n)):
+        raise ValueError(f"verdicts pour {sorted(set(ids))[:10]} au lieu de 0 à {n - 1}")
+
+
+def modeles_verification(auteur: str) -> list[str] | None:
+    """Relecteurs (mode openrouter) : les modèles retenus, sauf celui qui a rédigé. None en mode anthropic."""
+    if LLM_PROVIDER != "openrouter":
+        return None
+    tous = list(dict.fromkeys(MODELES_OPENROUTER["principal"] + MODELES_OPENROUTER["tri"]))
+    autres = [m for m in tous if not _meme_modele(m, auteur)]
+    if not autres:
+        log("  ! un seul modèle disponible : il relit ses propres textes")
+    return autres or tous
+
+
+def verifier_textes(groups: list[dict], articles: list[dict], threads: list[dict], auteur: str,
+                    ignored: set[int] | None = None, *, modeles: list[str] | None = None,
+                    fournisseur: str | None = None) -> tuple[list[dict], dict]:
+    """Relit les textes des groupes (voir plus haut) et retire ceux jugés infidèles.
+    `articles` : articles envoyés à l'appel principal ; `ignored` reçoit ceux d'une nouvelle histoire refusée.
+    Retourne (groupes conservés, relevé : nombre d'éléments relus, refusés, consommation, modèle, refus)."""
+    items = elements_a_verifier(groups, threads)
+    stats = {"verif_elements": len(items), "verif_rejets": 0, "verif_input_tokens": 0, "verif_output_tokens": 0,
+             "verif_modele": "", "refus": []}
+    if not items:
+        return groups, stats
+    data, u = ask_llm(SYSTEM_VERIF, texte_verification(items), SCHEMA_VERIF, "verification",
+                      fournisseur=fournisseur, modeles=modeles or modeles_verification(auteur),
+                      valider=lambda d: verifier_verdicts(d, len(items)))
+    stats.update(verif_input_tokens=u.get("input_tokens", 0), verif_output_tokens=u.get("output_tokens", 0),
+                 verif_modele=u.get("model", ""))
+    verdicts = {v["id"]: v for v in data["verdicts"]}
+    refusees = set()
+    for k, it in enumerate(items):
+        v = verdicts.get(k) or {"fidele": False, "probleme": "pas de verdict"}
+        if v["fidele"] is True:
+            continue
+        stats["verif_rejets"] += 1
+        stats["refus"].append({"champ": it["champ"], "texte": it["texte"][:300], "probleme": v["probleme"][:300]})
+        log(f"  ✗ {it['champ']} refusé à la relecture ({v['probleme'][:200]}) : {it['texte'][:160]}")
+        g = groups[it["g"]]
+        if it["champ"] == "nouvelle":
+            refusees.add(it["g"])
+        elif it["champ"] == "evolution":
+            g["update"] = ""
+        else:
+            g["title"] = ""
+    if refusees and ignored is not None:
+        index = {id(a): i for i, a in enumerate(articles)}
+        ignored.update(index[id(m["_a"])] for gi in refusees for m in groups[gi]["members"]
+                       if not m["mirror"] and id(m["_a"]) in index)
+    return [g for gi, g in enumerate(groups) if gi not in refusees], stats
 
 
 def clean_tags(tags: list[str]) -> list[str]:
@@ -1350,6 +1504,18 @@ def main() -> int:
 
     ignored: set[int] = set()
     groups = build_groups(raw, prompt_articles, known_ids, ignored)
+    verif: dict = {}
+    if raw and verification_active():
+        try:
+            groups, verif = verifier_textes(groups, prompt_articles, threads, usage["model"], ignored)
+        except Exception as e:  # relecture impossible : rien n'est publié, les articles seront relus
+            rpc(http, "ingest_run_v2", {"payload": {**base, "seen_urls": [], "status": "error",
+                                                    "error": f"vérification : {str(e)[:980]}",
+                                                    "model": usage["model"], "groups": []}})
+            raise
+        if verif["verif_elements"]:
+            log(f"Relecture par {verif['verif_modele']} : {verif['verif_rejets']}/{verif['verif_elements']} "
+                f"texte(s) refusé(s)")
     groups = merge_auto(groups, routing["auto"], articles, threads, routing["reprises"])
     payload = {
         **base, **usage, "status": "ok",
@@ -1388,6 +1554,8 @@ def main() -> int:
             "nouveau_manifeste": bool(manif and manif["id"] is None),
             "cache": bool(manif and manif["cache"]) and LLM_PROVIDER == "anthropic",
             "gardes": sum(1 for g in groups for m in g["members"] if not m["mirror"]),
+            **{k: v for k, v in verif.items() if k != "refus"},
+            **({"verif_refus": verif["refus"][:10]} if verif.get("refus") else {}),
         },
         "empreintes": [{"u": m["url"], "e": m["_fp"], "s": m["_slug"], "d": m["domain"], "a": flag}
                        for groupe, flag in ((analyses, True), (revus, False))

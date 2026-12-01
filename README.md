@@ -49,6 +49,8 @@ variante `:free` à prix nul en entrée et en sortie, compatibles avec la sortie
 
 **Contrôle des réponses** (mode openrouter) : JSON lisible et conforme au schéma (certains fournisseurs ne le prennent que comme une indication), identifiants d'articles parmi ceux envoyés, `existing_story_id` égal à 0 ou à une histoire connue. Une réponse refusée, tronquée ou fausse est réessayée une fois sans le modèle fautif ; si le second essai échoue aussi, le passage échoue comme une erreur d'API (relevé `runs.status = error`, articles non marqués vus, lot réduit puis sauté après des échecs répétés) : rien n'est publié à partir d'une réponse fausse. Pour le tri, un échec n'écarte simplement rien. Le modèle qui a réellement répondu est noté dans `runs.model` ; `cache_read_tokens` et `cache_write_tokens` valent 0.
 
+**Relecture avant publication** (filet contre les informations fausses ; `VERIFICATION=auto` par défaut, soit active en mode openrouter seulement ; `1` toujours, `0` jamais) : chaque texte destiné au site (titre et résumé d'une nouvelle histoire, nouveau titre, évolution) est relu, avec les extraits de ses articles et la présentation de l'histoire, par un **autre** modèle que celui qui l'a rédigé. Les chiffres absents des extraits lui sont signalés. Un texte jugé infidèle (fait contredit ou inversé, chiffre ou fait absent, hypothèse présentée comme un fait) n'est pas publié : l'évolution ou le nouveau titre est retiré (l'article reste rattaché à son histoire), la nouvelle histoire n'est pas créée. Si la relecture échoue, le passage échoue (rien n'est publié, articles relus au passage suivant). Relevé dans `runs.etapes` : `verif_elements`, `verif_rejets`, `verif_modele`, `verif_refus`. Une requête de plus par passage ; effort `OPENROUTER_EFFORT_VERIF` (défaut `medium`).
+
 **Comparer avant de choisir** : `tools/compare_models.py` rejoue les dernières fenêtres déjà traitées (prompts construits comme dans le worker, lecture seule, rien n'est écrit en base) sur la référence et chaque candidat, puis donne par modèle : JSON valide, identifiants invalides, nouvelles histoires et rattachements, accord avec la référence, doublons probables (nouvelle histoire très proche d'une histoire suivie, par les embeddings du worker), latence et extraits de résumés. Le plus simple : lancer le workflow **compare-models** (Actions → compare-models → Run workflow) et lire le résumé du job.
 
 ```bash
@@ -105,6 +107,8 @@ curl -H "x-api-key: $ZN_KEY" ".../news-api/topics/informatique-quantique/digest?
 | `PREFERES_TRI` | variable, facultatif | Modèles gratuits du premier tri, même format |
 | `OPENROUTER_TIMEOUT` | variable, facultatif | Défaut `240` : secondes d'attente par appel OpenRouter |
 | `OPENROUTER_EFFORT` | variable, facultatif | Effort de raisonnement demandé aux modèles OpenRouter pour l'appel principal (`low`, `medium`…) ; rien n'est envoyé si vide (défaut) |
+| `VERIFICATION` | variable, facultatif | Défaut `auto` (relecture avant publication en mode openrouter) ; `1` toujours, `0` jamais |
+| `OPENROUTER_EFFORT_VERIF` | variable, facultatif | Défaut `medium` : effort de raisonnement de la relecture |
 | `OPENROUTER_EFFORT_TRI` | variable, facultatif | Défaut `low` : effort de raisonnement du tri. Dans les deux cas, envoyé seulement si tous les modèles appelés l'acceptent |
 | `HF_TOKEN` | secret, facultatif | Token Hugging Face (lecture), évite les limites de débit |
 | `CLAUDE_MODEL` | variable, facultatif | Défaut `claude-opus-5-5` |

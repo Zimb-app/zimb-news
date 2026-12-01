@@ -26,7 +26,7 @@ jobs:
     if: vars.WORKER_ACTIF == 'true'
     runs-on: ubuntu-latest
     # 15 min : en mode openrouter, les modèles gratuits répondent parfois en plusieurs minutes
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -58,6 +58,8 @@ jobs:
           OPENROUTER_TIMEOUT: ${{ vars.OPENROUTER_TIMEOUT }}
           OPENROUTER_EFFORT: ${{ vars.OPENROUTER_EFFORT }}
           OPENROUTER_EFFORT_TRI: ${{ vars.OPENROUTER_EFFORT_TRI }}
+          OPENROUTER_EFFORT_VERIF: ${{ vars.OPENROUTER_EFFORT_VERIF }}
+          VERIFICATION: ${{ vars.VERIFICATION }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
           CLAUDE_EFFORT: ${{ vars.CLAUDE_EFFORT }}
