@@ -59,6 +59,8 @@ variante `:free` à prix nul en entrée et en sortie, compatibles avec la sortie
 
 **Sources des textes** (`texte_sources`, migration `20261201_sources_textes.sql`, dans les deux modes) : pour chaque texte publié (résumé d'une nouvelle histoire, nouveau titre, évolution), le worker enregistre ses articles sources dans l'ordre d'affichage : l'article qui contient la preuve d'abord, puis les autres articles du groupe, les reprises en dernier, 5 au plus. Les articles rattachés automatiquement ensuite n'en font pas partie. Écriture par `news_sources_textes(payload)` (service_role), lecture publique, par exemple `texte_sources?thread_id=in.(…)&select=thread_id,update_id,champ,rang,article_url,articles(domain,title_guess)&order=rang`. Le site pourra afficher `[1]`, `[2]`… en exposant après chaque texte, chacun relié à son article. Sans la migration, le worker publie les textes sans renvois.
 
+**Garde-fou anti-doublon** (`DOUBLONS=auto` par défaut, mêmes conditions que la relecture ; `1` toujours, `0` jamais) : avant la relecture, chaque nouvelle histoire proposée est comparée par embeddings aux histoires suivies. Au-delà de `DOUBLON_SIM` (défaut : le seuil de rattachement automatique), ses 3 plus proches sont soumises à un **autre** modèle que l'auteur, qui dit s'il s'agit du même événement (un même thème ne suffit pas ; dans le doute, non). Si oui, les articles sont rattachés à l'histoire existante, sans texte à publier, au lieu de créer un doublon. Si la vérification échoue, rien n'est fusionné et la nouvelle histoire suit la relecture normale. Relevé dans `runs.etapes` : `doublons_candidats`, `doublons_fusionnes`, `doublons_fusions`.
+
 **Comparer avant de choisir** : `tools/compare_models.py` rejoue les dernières fenêtres déjà traitées (prompts construits comme dans le worker, lecture seule, rien n'est écrit en base) sur la référence et chaque candidat, puis donne par modèle : JSON valide, identifiants invalides, nouvelles histoires et rattachements, accord avec la référence, doublons probables (nouvelle histoire très proche d'une histoire suivie, par les embeddings du worker), latence et extraits de résumés. Le plus simple : lancer le workflow **compare-models** (Actions → compare-models → Run workflow) et lire le résumé du job.
 
 ```bash
@@ -115,6 +117,8 @@ curl -H "x-api-key: $ZN_KEY" ".../news-api/topics/informatique-quantique/digest?
 | `PREFERES_TRI` | variable, facultatif | Modèles gratuits du premier tri, même format |
 | `OPENROUTER_TIMEOUT` | variable, facultatif | Défaut `240` : secondes d'attente par appel OpenRouter |
 | `OPENROUTER_EFFORT` | variable, facultatif | Effort de raisonnement demandé aux modèles OpenRouter pour l'appel principal (`low`, `medium`…) ; rien n'est envoyé si vide (défaut) |
+| `DOUBLONS` | variable, facultatif | Défaut `auto` (garde-fou anti-doublon en mode openrouter) ; `1` toujours, `0` jamais |
+| `DOUBLON_SIM` | variable, facultatif | Ressemblance (embeddings) à partir de laquelle une nouvelle histoire est soumise à la vérification des doublons ; défaut : `AUTO_ATTACH` |
 | `OPENROUTER_TEMPERATURE` | variable, facultatif | Défaut `0` ; `aucune` = température du modèle |
 | `EXTRAIT_CHARS` | variable, facultatif | Longueur des extraits envoyés à l'appel principal et à la relecture (défaut 700 en mode openrouter, 320 en mode anthropic ; 320 stockés dans tous les cas) |
 | `VERIFICATION` | variable, facultatif | Défaut `auto` (relecture avant publication en mode openrouter) ; `1` toujours, `0` jamais |
