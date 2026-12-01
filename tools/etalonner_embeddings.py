@@ -143,13 +143,19 @@ def mesurer(cas: list[dict], histoires: list[dict], A: np.ndarray, H: np.ndarray
 
     res = {"n": len(cas), "med_bonne": float(np.median(bonnes)), "med_mauvaise": float(np.median(mauvaises)),
            "exactitude": float(justes.mean()), "bonnes": np.array(bonnes), "regle": regle}
-    res["seuils"] = {}
-    for marge in (0.05, 0.10, 0.15):
-        for s in np.arange(0.30, 0.99, 0.005):
-            p, couv = regle(float(s), marge)
-            if p == p and p >= PRECISION_CIBLE and couv > 0:
-                res["seuils"][marge] = (float(s), p, couv)
-                break
+    # meilleure règle : couverture maximale avec au moins PRECISION_CIBLE de précision, seuil et marge cherchés
+    # ensemble (la précision n'est pas monotone en un seul des deux) ; et, par marge, la meilleure couverture
+    res["seuils"], res["meilleure"] = {}, None
+    for marge in np.arange(0.05, 0.255, 0.01):
+        meilleure_marge = None
+        for s in np.arange(0.30, 0.99, 0.01):
+            p, couv = regle(float(s), float(marge))
+            if p == p and p >= PRECISION_CIBLE and couv > 0 and (meilleure_marge is None or couv > meilleure_marge[2]):
+                meilleure_marge = (float(s), p, couv)
+        if meilleure_marge:
+            res["seuils"][round(float(marge), 2)] = meilleure_marge
+            if res["meilleure"] is None or meilleure_marge[2] > res["meilleure"][3]:
+                res["meilleure"] = (meilleure_marge[0], round(float(marge), 2), meilleure_marge[1], meilleure_marge[2])
     return res
 
 
@@ -161,26 +167,26 @@ def rapport(mesures: dict, jours: int) -> str:
               f"{next(iter(mesures.values()))['n'] if mesures else 0} articles ; candidates : histoires actives "
               f"au moment de l'article ({w.MAX_THREADS} au plus).", "",
               "| Modèle | Bonne histoire (médiane) | Meilleure mauvaise (médiane) | Exactitude | Règle actuelle "
-              f"({w.AUTO_ATTACH:.2f} / marge {w.AUTO_MARGIN:.2f}) : précision · couverture | Seuil pour "
-              f"{PRECISION_CIBLE:.0%} de précision (marge 0,10) · couverture | EMPREINTE_SIM équivalent | Coût |",
+              f"({w.AUTO_ATTACH:.2f} / marge {w.AUTO_MARGIN:.2f}) : précision · couverture | Meilleure règle à "
+              f"{PRECISION_CIBLE:.0%} de précision : seuil / marge · couverture (précision) | EMPREINTE_SIM équivalent | Coût |",
               "|---|---|---|---|---|---|---|---|"]
     for modele, m in mesures.items():
         if "erreur" in m:
             lignes.append(f"| `{modele}` | erreur : {m['erreur']} | | | | | | |")
             continue
         p, couv = m["regle"](w.AUTO_ATTACH, w.AUTO_MARGIN)
-        s = m["seuils"].get(0.10)
-        seuil = f"{s[0]:.3f} · {s[2]:.0%}" if s else "jamais atteint"
+        b = m["meilleure"]
+        seuil = f"{b[0]:.2f} / marge {b[1]:.2f} · {b[3]:.0%} ({b[2]:.1%})" if b else "jamais atteint"
         emp = float(np.quantile(m["bonnes"], rang_empreinte))
         lignes.append(f"| `{modele}` | {m['med_bonne']:.3f} | {m['med_mauvaise']:.3f} | {m['exactitude']:.1%} "
                       f"| {p:.1%} · {couv:.0%} | {seuil} | {emp:.3f} | {m['cout']:.4f} $ |")
     lignes += ["", "Précision : part des rattachements automatiques qui vont à la bonne histoire ; couverture : part "
                "des articles rattachés sans LLM. Les seuils d'un modèle ne valent que pour lui.", "",
-               "Autres marges (seuil · précision · couverture) :", ""]
+               "Meilleure règle par marge (seuil · précision · couverture) :", ""]
     for modele, m in mesures.items():
         if "erreur" not in m:
             lignes.append(f"- `{modele}` : " + " ; ".join(
-                f"marge {marge:.2f} → {s[0]:.3f} · {s[1]:.1%} · {s[2]:.0%}" for marge, s in sorted(m["seuils"].items())))
+                f"marge {marge:.2f} → {s[0]:.3f} · {s[1]:.1%} · {s[2]:.0%}" for marge, s in sorted(m["seuils"].items()) if round(marge * 100) % 5 == 0))
     return "\n".join(lignes)
 
 
