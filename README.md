@@ -35,6 +35,37 @@ GitHub Actions (toutes les 15 min)                Supabase (Postgres)           
 - Deux appels au plus par passage : le premier tri (Haiku), puis l'appel principal avec les nouveaux articles de la fenêtre (jusqu'à 400) qui ne viennent pas d'une source ignorée, ne sont ni des reprises connues par empreinte ni rattachés automatiquement par embeddings, et n'ont pas été écartés par le tri, avec le manifeste et son journal.
 - Les tables `stories` / `story_articles`, la vue `latest_stories` et la fonction `trending` (utilisée par `top_stories`) datent des premières versions ; les deux premières ne sont plus alimentées.
 
+## Fournisseur LLM
+
+Le tri et l'appel principal passent par `ask_llm()` (`worker/worker.py`), qui parle à l'un de deux fournisseurs selon la variable `LLM_PROVIDER` :
+
+- **`anthropic`** (défaut, comportement historique inchangé) : Claude (`CLAUDE_MODEL`, `TRI_MODEL`), cache de prompt, repli serveur sur refus.
+- **`openrouter`** : modèles gratuits (`:free`) d'OpenRouter, par l'API compatible OpenAI (`/chat/completions`, sortie `json_schema` stricte, `provider.require_parameters` pour n'utiliser que des fournisseurs qui appliquent le schéma). Pas de cache de prompt : le manifeste et le journal sont envoyés en texte. Ne coûte rien tant que seules des variantes `:free` sont listées (OpenRouter facture le modèle qui a réellement répondu). Limites du compte : 20 requêtes par minute et 1 000 par jour ; le worker en fait environ 2 par passage, soit ~200 par jour.
+
+**Bascule** : variable `LLM_PROVIDER` du dépôt (`openrouter` ou `anthropic`), prise en compte au passage suivant, réversible à tout moment. Repasser à `anthropic` reconstruit le manifeste (cache de prompt).
+
+**Choix des modèles** (mode openrouter) : à chaque passage, le worker lit le catalogue public d'OpenRouter (`GET /api/v1/models`, gardé 1 h en mémoire) et ne retient que les modèles de `PREFERES_PRINCIPAL` (appel principal) et `PREFERES_TRI` (tri), dans leur ordre, qui sont encore :
+variante `:free` à prix nul en entrée et en sortie, compatibles avec la sortie structurée (`structured_outputs`), avec un contexte d'au moins 128 000 tokens et sans expiration dans les 7 jours. Jamais un autre modèle gratuit pris au hasard. Les 3 premiers retenus partent ensemble (paramètre `models`) : OpenRouter passe de lui-même au suivant en cas d'erreur. Aucun modèle principal disponible → le job échoue (code ≠ 0) sans rien lire ni écrire ; aucun modèle de tri → le tri passe par les modèles principaux.
+
+**Contrôle des réponses** (mode openrouter) : JSON lisible et conforme au schéma (certains fournisseurs ne le prennent que comme une indication), identifiants d'articles parmi ceux envoyés, `existing_story_id` égal à 0 ou à une histoire connue. Une réponse refusée, tronquée ou fausse est réessayée une fois sans le modèle fautif ; si le second essai échoue aussi, le passage échoue comme une erreur d'API (relevé `runs.status = error`, articles non marqués vus, lot réduit puis sauté après des échecs répétés) : rien n'est publié à partir d'une réponse fausse. Pour le tri, un échec n'écarte simplement rien. Le modèle qui a réellement répondu est noté dans `runs.model` ; `cache_read_tokens` et `cache_write_tokens` valent 0.
+
+**Comparer avant de choisir** : `tools/compare_models.py` rejoue les dernières fenêtres déjà traitées (prompts construits comme dans le worker, lecture seule, rien n'est écrit en base) sur la référence et chaque candidat, puis donne par modèle : JSON valide, identifiants invalides, nouvelles histoires et rattachements, accord avec la référence, doublons probables (nouvelle histoire très proche d'une histoire suivie, par les embeddings du worker), latence et extraits de résumés. Le plus simple : lancer le workflow **compare-models** (Actions → compare-models → Run workflow) et lire le résumé du job.
+
+```bash
+# local (SUPABASE_URL, SUPABASE_SECRET_KEY, OPENROUTER_API_KEY ; ANTHROPIC_API_KEY pour une référence Claude)
+python tools/compare_models.py --n 4                              # tous les modèles gratuits utilisables, référence CLAUDE_MODEL
+python tools/compare_models.py --reference historique             # référence gratuite : décisions enregistrées en production
+python tools/compare_models.py --etape tri --modeles a:free,b:free --reference claude-haiku-5-5
+```
+
+La référence « historique » ne coûte rien (décisions déjà enregistrées) ; une référence Claude est appelée en direct, donc facturée. Les histoires actives étant celles du moment, celles nées de ces articles figurent déjà dans le manifeste : rattacher y est plus facile que dans un vrai passage, pour tous les modèles. La comparaison vaut entre modèles.
+
+Puis régler `PREFERES_PRINCIPAL` et `PREFERES_TRI` (identifiants séparés par des virgules, par ordre de préférence). Sans ces variables, le worker utilise les listes par défaut de `worker.py`, établies d'après le catalogue du 01/12/2026 sans comparaison.
+
+**Veille** : le workflow **check-free-models** (chaque lundi, ou à la demande) vérifie que les modèles préférés sont toujours gratuits, compatibles et sans expiration dans les 14 jours ; sinon il ouvre ou met à jour l'issue « Modèles gratuits OpenRouter à revoir », avec la liste des autres modèles gratuits utilisables. L'issue est fermée quand tout est rentré dans l'ordre.
+
+Les extraits envoyés sont des débuts d'articles de presse publics ; les points d'accès gratuits peuvent conserver les prompts.
+
 ## API de veille tech & science (`supabase/functions/news-api`)
 
 Fonction Edge Supabase, protégée par clé (`x-api-key`), page web : `site/sujets.html`.
@@ -66,7 +97,13 @@ curl -H "x-api-key: $ZN_KEY" ".../news-api/topics/informatique-quantique/digest?
 |---|---|---|
 | `SUPABASE_URL` | variable | `https://tsjehdeifdpdzyzzdhup.supabase.co` |
 | `SUPABASE_SECRET_KEY` | secret | Clé secrète Supabase (`sb_secret_…`), utilisée uniquement pour écrire |
-| `ANTHROPIC_API_KEY` | secret | Clé API Claude |
+| `ANTHROPIC_API_KEY` | secret | Clé API Claude (mode `anthropic`, et référence de `compare-models`) |
+| `LLM_PROVIDER` | variable, facultatif | Défaut `anthropic` ; `openrouter` pour les modèles gratuits (voir « Fournisseur LLM ») |
+| `OPENROUTER_API_KEY` | secret | Clé OpenRouter (mode `openrouter` et `compare-models`) |
+| `PREFERES_PRINCIPAL` | variable, facultatif | Modèles gratuits de l'appel principal, par ordre de préférence, séparés par des virgules |
+| `PREFERES_TRI` | variable, facultatif | Modèles gratuits du premier tri, même format |
+| `OPENROUTER_TIMEOUT` | variable, facultatif | Défaut `240` : secondes d'attente par appel OpenRouter |
+| `OPENROUTER_EFFORT` | variable, facultatif | Effort de raisonnement demandé aux modèles OpenRouter (`low`, `medium`…), rien n'est envoyé si vide |
 | `HF_TOKEN` | secret, facultatif | Token Hugging Face (lecture), évite les limites de débit |
 | `CLAUDE_MODEL` | variable, facultatif | Défaut `claude-opus-5-5` |
 | `CLAUDE_EFFORT` | variable, facultatif | Défaut `medium` (`low` pour réduire le coût) |
@@ -81,6 +118,8 @@ curl -H "x-api-key: $ZN_KEY" ".../news-api/topics/informatique-quantique/digest?
 
 ```bash
 pip install -r worker/requirements.txt
-DRY_RUN=1 python worker/worker.py      # lit GDELT et les histoires actives, affiche le prompt, sans appeler Claude ni écrire en base
-                                       # (nécessite SUPABASE_URL et SUPABASE_SECRET_KEY)
+DRY_RUN=1 python worker/worker.py      # lit GDELT et les histoires actives, affiche le prompt, sans appeler le modèle ni écrire en base
+                                       # (nécessite SUPABASE_URL et SUPABASE_SECRET_KEY ; avec LLM_PROVIDER=openrouter,
+                                       # affiche aussi les modèles gratuits retenus)
+python tools/verifier_modeles.py       # état des modèles gratuits préférés (catalogue public, sans clé)
 ```
