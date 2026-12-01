@@ -15,6 +15,9 @@ on:
       reference:
         description: "Référence : modèle Claude (vide = CLAUDE_MODEL ou TRI_MODEL, payant), historique (gratuit) ou aucun"
         default: ""
+      variantes:
+        description: "Appel principal : brut, rangé (articles par paquets, manifeste réduit) ou brut,rangé"
+        default: "brut"
       etape:
         description: "Appel comparé"
         type: choice
@@ -48,13 +51,14 @@ jobs:
       - name: Comparer
         run: |
           python tools/compare_models.py --n "$N" --modeles "$MODELES" --reference "$REFERENCE" \
-            --etape "$ETAPE" --sortie rapport.md --brut reponses.json
+            --etape "$ETAPE" --variantes "${VARIANTES:-brut}" --sortie rapport.md --brut reponses.json
           cat rapport.md >> "$GITHUB_STEP_SUMMARY"
         env:
           N: ${{ inputs.n }}
           MODELES: ${{ inputs.modeles }}
           REFERENCE: ${{ inputs.reference }}
           ETAPE: ${{ inputs.etape }}
+          VARIANTES: ${{ inputs.variantes }}
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -71,6 +75,8 @@ jobs:
           OPENROUTER_EFFORT_TRI: ${{ vars.OPENROUTER_EFFORT_TRI }}
           OPENROUTER_EFFORT_VERIF: ${{ vars.OPENROUTER_EFFORT_VERIF }}
           OPENROUTER_TEMPERATURE: ${{ vars.OPENROUTER_TEMPERATURE }}
+          PAQUET_SIM: ${{ vars.PAQUET_SIM }}
+          CANDIDATES_PAQUET: ${{ vars.CANDIDATES_PAQUET }}
           EMBED_CACHE: .cache/fastembed
 
       - uses: actions/upload-artifact@v4
