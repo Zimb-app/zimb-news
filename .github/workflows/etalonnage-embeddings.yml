@@ -1,0 +1,63 @@
+name: etalonnage-embeddings
+# Compare des modèles d'embeddings (local du worker, OpenRouter) sur les rattachements réels des derniers jours et
+# propose les seuils du worker. Lecture seule : rien n'est écrit en base. Rapport dans le résumé du job.
+
+on:
+  workflow_dispatch:
+    inputs:
+      jours:
+        description: "Jours de rattachements pris comme référence"
+        default: "3"
+      max:
+        description: "Articles de référence au plus"
+        default: "800"
+      modeles:
+        description: "Modèles séparés par des virgules (local = celui du worker ; vide = liste par défaut)"
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  etalonner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: worker/requirements.txt
+
+      - run: pip install -r worker/requirements.txt
+
+      - name: Cache du modèle d'embeddings
+        uses: actions/cache@v4
+        with:
+          path: .cache/fastembed
+          key: fastembed-paraphrase-multilingual-MiniLM-L12-v2
+
+      - name: Étalonner
+        run: |
+          python tools/etalonner_embeddings.py --jours "${JOURS:-3}" --max "${MAX:-800}" ${MODELES:+--modeles "$MODELES"} --sortie rapport.md
+          cat rapport.md >> "$GITHUB_STEP_SUMMARY"
+        env:
+          JOURS: ${{ inputs.jours }}
+          MAX: ${{ inputs.max }}
+          MODELES: ${{ inputs.modeles }}
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ACTIVE_HOURS: ${{ vars.ACTIVE_HOURS }}
+          AUTO_ATTACH: ${{ vars.AUTO_ATTACH }}
+          EMBED_CACHE: .cache/fastembed
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: etalonnage-embeddings
+          path: rapport.md
+          if-no-files-found: ignore
+          retention-days: 14
