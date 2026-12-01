@@ -6,7 +6,8 @@ pages d'archive, sources jamais gardées), mêmes regroupements de reprises, mê
 embeddings, même manifeste (neuf, sans journal) et même texte des articles. Les adresses déjà vues et les empreintes
 sont ignorées : ces articles ont déjà été traités, sinon rien ne partirait au modèle.
 
-Chaque prompt part à la référence, puis à chaque candidat OpenRouter (un modèle à la fois, sans repli).
+Chaque prompt part à la référence, puis à chaque candidat : modèle OpenRouter (un à la fois, sans repli) ou modèle
+Claude (claude-…, appelé exactement comme dans le worker, avec CLAUDE_EFFORT ; payant).
 
 Lecture seule : histoires actives, sujets de la semaine, sources ignorées, derniers passages et, avec la référence
 « historique », les rattachements enregistrés. Rien n'est écrit en base.
@@ -15,7 +16,8 @@ Usage :
   python tools/compare_models.py [--n 4] [--modeles id1,id2] [--reference MODELE|historique|aucun]
                                  [--etape principal|tri] [--sortie rapport.md] [--brut reponses.json]
 
-  --modeles    défaut : tous les modèles gratuits utilisables du catalogue OpenRouter (critères du worker)
+  --modeles    défaut : « gratuits », tous les modèles gratuits utilisables du catalogue OpenRouter (critères du
+               worker) ; par exemple « gratuits,claude-haiku-5-5 » pour y ajouter Haiku 5.5
   --reference  défaut : CLAUDE_MODEL (appel principal) ou TRI_MODEL (tri), appelé en direct (payant) ;
                « historique » : décision enregistrée en production par le worker (gratuit, appel principal seulement)
 
@@ -130,6 +132,11 @@ def decisions(groups: list[dict], n: int, histoires: set[int]) -> dict[int, obje
             if 0 <= i < n and i not in d:
                 d[i] = sid if sid in histoires else NOUVELLE
     return {i: d.get(i, ECARTE) for i in range(n)}
+
+
+def fournisseur_de(modele: str) -> str:
+    """Les modèles Claude (claude-…) passent par l'API Anthropic, avec CLAUDE_EFFORT comme dans le worker."""
+    return "anthropic" if modele.startswith("claude-") else "openrouter"
 
 
 def pct(num: float, den: float) -> str:
@@ -285,8 +292,8 @@ def main() -> int:
     global SEUIL_DOUBLON
     p = argparse.ArgumentParser(description="Compare des modèles sur des prompts réels du worker (lecture seule).")
     p.add_argument("--n", type=int, default=4, help="nombre de fenêtres GDELT rejouées (défaut 4)")
-    p.add_argument("--modeles", default="", help="modèles OpenRouter, séparés par des virgules "
-                                                 "(défaut : tous les gratuits utilisables)")
+    p.add_argument("--modeles", default="", help="modèles séparés par des virgules : OpenRouter, Claude (claude-…), "
+                                                 "ou « gratuits » (défaut : tous les gratuits utilisables)")
     p.add_argument("--reference", default="", help="modèle Claude, « historique » ou « aucun »")
     p.add_argument("--etape", choices=("principal", "tri"), default="principal")
     p.add_argument("--pause", type=float, default=3.5, help="secondes entre deux appels OpenRouter (20 par minute au plus)")
@@ -301,17 +308,23 @@ def main() -> int:
     if reference == "historique" and args.etape == "tri":
         w.log("La référence « historique » ne vaut que pour l'appel principal (le tri n'est pas enregistré).")
         return 2
-    manquant = [k for k in ("SUPABASE_URL", "SUPABASE_SECRET_KEY", "OPENROUTER_API_KEY")
-                + (("ANTHROPIC_API_KEY",) if claude else ()) if not os.environ.get(k)]
-    if manquant:
-        w.log(f"Variables manquantes : {', '.join(manquant)}")
-        return 2
-
-    candidats = [m.strip() for m in args.modeles.split(",") if m.strip()] or sorted(w.modeles_gratuits())
+    # « gratuits » : tous les modèles gratuits utilisables ; claude-… : modèle Claude, appelé comme dans le worker
+    demandes = [m.strip() for m in args.modeles.split(",") if m.strip()] or ["gratuits"]
+    candidats = list(dict.fromkeys(x for m in demandes
+                                   for x in (sorted(w.modeles_gratuits()) if m == "gratuits" else [m])
+                                   if x != reference))
     if not candidats:
         w.log("Aucun modèle candidat.")
         return 2
-    for m, raison in w.etat_preferes(candidats).items():
+    via_openrouter = [m for m in candidats if fournisseur_de(m) == "openrouter"]
+    manquant = [k for k in ("SUPABASE_URL", "SUPABASE_SECRET_KEY")
+                + (("OPENROUTER_API_KEY",) if via_openrouter else ())
+                + (("ANTHROPIC_API_KEY",) if claude or len(via_openrouter) < len(candidats) else ())
+                if not os.environ.get(k)]
+    if manquant:
+        w.log(f"Variables manquantes : {', '.join(manquant)}")
+        return 2
+    for m, raison in w.etat_preferes(via_openrouter).items():
         if raison:
             w.log(f"  ! {m} : {raison} (comparé quand même)")
 
@@ -338,8 +351,9 @@ def main() -> int:
         reponses[modele] = []
         for pr in prompts:
             w.log(f"{modele} ← {pr['fichier'].rsplit('/', 1)[-1]}")
-            reponses[modele].append(appeler(modele, "openrouter", pr, args.etape))
-            time.sleep(args.pause)
+            reponses[modele].append(appeler(modele, fournisseur_de(modele), pr, args.etape))
+            if fournisseur_de(modele) == "openrouter":
+                time.sleep(args.pause)
 
     ref_res = reponses.get(reference)
     if args.etape == "principal":

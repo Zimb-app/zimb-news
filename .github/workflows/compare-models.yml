@@ -10,7 +10,7 @@ on:
         description: "Nombre de fenêtres GDELT de 15 min rejouées"
         default: "4"
       modeles:
-        description: "Modèles OpenRouter séparés par des virgules (vide = tous les gratuits utilisables)"
+        description: "Modèles séparés par des virgules : OpenRouter, Claude (claude-…, payant) ou gratuits (vide = tous les gratuits utilisables)"
         default: ""
       reference:
         description: "Référence : modèle Claude (vide = CLAUDE_MODEL ou TRI_MODEL, payant), historique (gratuit) ou aucun"
