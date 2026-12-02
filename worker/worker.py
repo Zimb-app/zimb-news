@@ -881,7 +881,10 @@ def _post_borne(url: str, body: dict, headers: dict, delai: float) -> httpx.Resp
             morceaux.append(morceau)
             if time.monotonic() > fin:
                 raise httpx.ReadTimeout(f"pas de réponse complète en {delai:.0f} s")
-        return httpx.Response(r.status_code, headers=r.headers, content=b"".join(morceaux))
+        # iter_bytes() a déjà décompressé le corps : sans ces en-têtes, httpx ne le décompresse pas une seconde fois
+        entetes = [(k, v) for k, v in r.headers.items()
+                   if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")]
+        return httpx.Response(r.status_code, headers=entetes, content=b"".join(morceaux))
 
 
 def _requete_openrouter(system: str, texte: str, schema: dict, purpose: str,
