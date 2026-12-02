@@ -24,6 +24,13 @@ on:
       fournisseurs:
         description: "Fournisseurs préférés par modèle, ex. openai/gpt-6-luna=openai/flex|openai (vide = répartition d'OpenRouter)"
         default: ""
+      pause:
+        description: "Secondes entre deux appels (vide = automatique ; ex. 960 pour tester la durée de vie du cache)"
+        default: ""
+      sans_relecture:
+        description: "Sans relecture ni pièges (test plus court)"
+        type: boolean
+        default: false
       variantes:
         description: "Appel principal : brut, rangé (comme la production), économe (manifeste figé en cache + articles isolés à extrait court), séparées par des virgules"
         default: "brut"
@@ -87,7 +94,7 @@ jobs:
         run: |
           python tools/compare_models.py --n "$N" --modeles "$MODELE" --reference "$REFERENCE" --etape "$ETAPE" \
             --avant "$AVANT" --pause "$PAUSE" --relecteurs "$RELECTEURS" --pieges-relecteurs "$MODELE" \
-            --variantes "${VARIANTES:-brut}" \
+            --variantes "${VARIANTES:-brut}" ${SANS_RELECTURE:+--sans-relecture} \
             --sortie rapport.md --brut reponses.json
           cat rapport.md >> "$GITHUB_STEP_SUMMARY"
           echo "NOM=$(echo "$MODELE" | tr '/:' '__')" >> "$GITHUB_ENV"
@@ -100,7 +107,8 @@ jobs:
           VARIANTES: ${{ inputs.variantes }}
           FOURNISSEURS_OPENROUTER: ${{ inputs.fournisseurs }}
           AVANT: ${{ needs.preparer.outputs.avant }}
-          PAUSE: ${{ needs.preparer.outputs.pause }}
+          PAUSE: ${{ inputs.pause || needs.preparer.outputs.pause }}
+          SANS_RELECTURE: ${{ inputs.sans_relecture && '1' || '' }}
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
