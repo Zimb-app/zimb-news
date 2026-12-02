@@ -125,7 +125,11 @@ MODELES_PAR_APPEL = 3        # paramètre `models` : OpenRouter passe de lui-mê
 CONTEXTE_MIN = 128_000
 EXPIRATION_MARGE = dt.timedelta(days=7)
 CATALOGUE_TTL = 3600         # catalogue des modèles gardé 1 h en mémoire
-OPENROUTER_TIMEOUT = float(os.environ.get("OPENROUTER_TIMEOUT") or 240)   # secondes par appel
+# Durée TOTALE maximale d'un appel, en secondes (OPENROUTER_TIMEOUT : même valeur pour tous les appels). Appel
+# principal : 480 s, car nemotron a déjà mis 461 s en production ; deux essais tiennent dans les 20 min du job.
+_DELAI = os.environ.get("OPENROUTER_TIMEOUT")
+OPENROUTER_TIMEOUT = {"principal": float(_DELAI or 480), "tri": float(_DELAI or 240),
+                      "verification": float(_DELAI or 240)}
 # Les modèles gratuits raisonnent souvent avant de répondre, et ce raisonnement compte dans max_tokens : au premier
 # essai (01/12/2026), certains ont épuisé 8 000 tokens sur le tri, dont la réponse n'est qu'une liste de numéros.
 # D'où une large marge (plafonnée au maximum de sortie des modèles appelés) et, pour le tri, un raisonnement court.
@@ -864,10 +868,28 @@ def parametres_sortie(purpose: str, modeles: list[str]) -> dict:
     return out
 
 
+def _post_borne(url: str, body: dict, headers: dict, delai: float) -> httpx.Response:
+    """POST dont la durée TOTALE est bornée à `delai` secondes. Le délai de lecture de httpx ne suffit pas :
+    OpenRouter envoie des commentaires de maintien de connexion tant que le modèle travaille, ce qui le relance
+    sans fin (le 02/12/2026, un appel à mistralai/mistral-nemo est resté plus de 30 min sans réponse).
+    Durée dépassée ou silence de plus de 60 s → httpx.TimeoutException."""
+    fin = time.monotonic() + delai
+    with httpx.stream("POST", url, json=body, headers=headers,
+                      timeout=httpx.Timeout(min(delai, 60.0), connect=30)) as r:
+        morceaux = []
+        for morceau in r.iter_bytes():
+            morceaux.append(morceau)
+            if time.monotonic() > fin:
+                raise httpx.ReadTimeout(f"pas de réponse complète en {delai:.0f} s")
+        return httpx.Response(r.status_code, headers=r.headers, content=b"".join(morceaux))
+
+
 def _requete_openrouter(system: str, texte: str, schema: dict, purpose: str,
                         modeles: list[str]) -> tuple[dict, dict]:
     """Un appel à OpenRouter, qui passe de lui-même au modèle suivant de `modeles` en cas d'erreur.
-    Débit dépassé ou fournisseur indisponible (429, 502, 503) : deux nouveaux essais, après Retry-After."""
+    Débit dépassé ou fournisseur indisponible (429, 502, 503) : deux nouveaux essais, après Retry-After.
+    Pas de réponse dans le délai d'OPENROUTER_TIMEOUT, ou connexion coupée en cours de réponse → ReponseLLMInvalide,
+    pour que _appel_openrouter réessaie sans ce modèle."""
     body = {
         "models": modeles,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": texte}],
@@ -880,13 +902,19 @@ def _requete_openrouter(system: str, texte: str, schema: dict, purpose: str,
     debut = time.monotonic()
     for essai in range(3):
         try:
-            r = httpx.post(f"{OPENROUTER_API}/chat/completions", json=body, headers=headers,
-                           timeout=httpx.Timeout(OPENROUTER_TIMEOUT, connect=30))
+            r = _post_borne(f"{OPENROUTER_API}/chat/completions", body, headers,
+                            OPENROUTER_TIMEOUT.get(purpose, 240.0))
         except httpx.ConnectError as e:
             if essai == 2:
                 raise RuntimeError(f"OpenRouter injoignable : {e}") from e
             time.sleep(5)
             continue
+        except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ReadError) as e:
+            duree = time.monotonic() - debut
+            log(f"  ! {purpose} : {modeles[0]} sans réponse exploitable après {duree:.0f} s "
+                f"({type(e).__name__} : {e})")
+            raise ReponseLLMInvalide(f"pas de réponse de {modeles[0]} en {duree:.0f} s ({type(e).__name__})",
+                                     usage_vide(modeles[0])) from e
         if r.status_code in (429, 502, 503) and essai < 2:
             attente = _attente(r.headers.get("retry-after"), 15.0 * (essai + 1))
             log(f"  OpenRouter {r.status_code} ({purpose}) : nouvel essai dans {attente:.0f} s")
