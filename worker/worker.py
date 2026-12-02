@@ -759,9 +759,9 @@ def ask_llm(system: str, content: str | list[dict], schema: dict, purpose: str, 
             valider=None) -> tuple[dict, dict]:
     """Appel à sortie JSON structurée (`schema`), quel que soit le fournisseur.
     purpose : "principal" (regroupement en histoires) ou "tri" (premier tri).
-    content : texte, ou blocs de texte Anthropic. En mode openrouter, les blocs sont envoyés tels quels (format
-              accepté par OpenRouter) : leurs cache_control servent aux fournisseurs qui en tiennent compte
-              (Anthropic, Gemini), les autres mettent en cache d'eux-mêmes le début commun des prompts.
+    content : texte, ou blocs de texte Anthropic. En mode openrouter, chaque bloc part dans son propre message
+              utilisateur, pour que le cache du fournisseur relise les messages du début (manifeste, journal),
+              identiques d'un passage à l'autre ; leurs cache_control ne sont gardés que pour Anthropic et Gemini.
     fournisseur, modeles : par défaut ceux de la configuration (LLM_PROVIDER ; CLAUDE_MODEL / TRI_MODEL, ou
               les modèles OpenRouter retenus par preparer_openrouter()).
     valider : contrôle de cohérence de la réponse, en mode openrouter seulement (en mode anthropic, le
@@ -924,7 +924,12 @@ def _requete_openrouter(system: str, texte: str | list[dict], schema: dict, purp
     pour que _appel_openrouter réessaie sans ce modèle."""
     body = {
         "models": modeles,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": texte}],
+        # blocs (manifeste, entrées de journal, articles) : un message chacun. Certains fournisseurs (gpt-6-luna,
+        # 02/12/2026) écrivent tout le prompt dans leur cache mais n'en relisent que des messages entiers : un seul
+        # message utilisateur, qui change à chaque passage, n'était jamais relu.
+        "messages": [{"role": "system", "content": system}]
+                    + ([{"role": "user", "content": texte}] if isinstance(texte, str)
+                       else [{"role": "user", "content": [b]} for b in texte]),
         "response_format": {"type": "json_schema",
                             "json_schema": {"name": f"zimb_news_{purpose}", "strict": True, "schema": schema}},
         "provider": {"require_parameters": True},   # seulement les fournisseurs qui appliquent le schéma

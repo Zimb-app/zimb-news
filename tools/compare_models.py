@@ -309,7 +309,7 @@ def rapport_principal(mesures: list[dict], reference: str, prompts: list[dict]) 
         "",
         "| Modèle | JSON valide | Ids d'articles invalides | Histoires inconnues | Nouvelles / rattachements "
         "| Accord rattachements | Accord global | Doublons probables | Refusés à la relecture | Latence moy. (max) "
-        "| Tokens entrée / cache / sortie | Coût estimé |",
+        "| Tokens entrée / lus en cache / écrits en cache / sortie | Coût estimé |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for m in mesures:
@@ -321,14 +321,16 @@ def rapport_principal(mesures: list[dict], reference: str, prompts: list[dict]) 
             f"| {m['nouvelles']} / {m['rattach']} | {pct(*m['acc_r'])} | {pct(*m['acc_g'])} "
             f"| {m['doublons']} / {m['nouvelles']} | {relecture} "
             f"| {sum(lat) / max(len(lat), 1):.0f} s ({max(lat, default=0):.0f} s) "
-            + f"| {m['tok_in']:,} / {m['tok_cache']:,} / {m['tok_out']:,} ".replace(",", " ") + f"| {cout(m)} |")
+            + f"| {m['tok_in']:,} / {m['tok_cache']:,} / {m['tok_ecrit']:,} / {m['tok_out']:,} ".replace(",", " ")
+            + f"| {cout(m)} |")
     lignes += ["", "Accord rattachements : part des articles que la référence rattache à une histoire suivie, "
                "rattachés à la même histoire. Accord global : même sort (écarté, nouvelle histoire ou même histoire "
                "suivie) sur tous les articles. Calculés sur les prompts où les deux réponses sont valides. "
                "Refusés à la relecture : textes (nouvelle histoire, nouveau titre, évolution) qu'un autre modèle a "
                "jugés infidèles aux extraits, et que le worker n'aurait donc pas publiés. Tokens : appel principal seul "
-               "(sans la relecture), raisonnement compris ; entrée = au plein tarif, cache = lus dans le cache du "
-               "fournisseur. Coût estimé : tarifs du catalogue OpenRouter."]
+               "(sans la relecture), raisonnement compris ; entrée = au plein tarif ; lus et écrits dans le cache du "
+               "fournisseur (lecture : 10 % du prix ou moins ; écriture : jusqu'à 125 %). Coût estimé : tarifs du "
+               "catalogue OpenRouter."]
     for m in mesures:
         lignes += ["", f"### `{m['modele']}`", ""]
         lignes += [f"- {e}" for e in m["extraits"]] or ["- (aucune nouvelle histoire)"]
@@ -673,7 +675,7 @@ def main() -> int:
                           else "rattachés" if isinstance(d, int) else "nouvelle histoire"] += 1
             nb = lambda x: f"{x:,}".replace(",", " ")
             rapport += (f"\n\nVariante « économe » : prompts de {nb(car_e)} caractères en tout, contre {nb(car_r)} pour "
-                        f"« rangé » ({pct(car_r - car_e, car_r)} de moins avant cache). Articles isolés envoyés avec "
+                        f"« rangé » ({(car_e - car_r) / max(car_r, 1):+.0%} avant cache). Articles isolés envoyés avec "
                         f"{args.isoles} caractères d'extrait : {sum(sorts.values())} ; en production : "
                         + ", ".join(f"{n} {k}" for k, n in sorts.most_common()) + ". Les isolés gardés en production "
                         "(rattachés ou nouvelle histoire) sont ceux qu'un extrait court risque de faire perdre.")
