@@ -1,95 +1,82 @@
 <!doctype html>
-<html lang="fr">
+<html lang="fr" data-cat="news">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Zimb Veille, exemples</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Veille, exemples · zimb.</title>
 <meta name="description" content="Exemples de veille IA pour ingénieurs et chercheurs : synthèses des 3 derniers jours sur 24 sujets, avec code et poids publiés, chiffres et sources.">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23c2410c'/><path d='M9 10h14L9 22h14' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<meta name="theme-color" content="#FFFCF0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#100F0F" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="https://api.zimb.app/design/logo-icone.svg" type="image/svg+xml">
+<link rel="stylesheet" href="https://api.zimb.app/design/zimb.css">
 <style>
-  :root {
-    --bg: #faf8f5; --surface: #ffffff; --text: #1c1917; --muted: #6b645d; --line: #e7e2db;
-    --accent: #c2410c; --accent-soft: #fff1e8; --chip: #f3efe9;
-    color-scheme: light;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) {
-      --bg: #141210; --surface: #1d1a17; --text: #f2eee9; --muted: #a39b92; --line: #2f2a25;
-      --accent: #fb923c; --accent-soft: #2a1b10; --chip: #27231f;
-      color-scheme: dark;
-    }
-  }
-  :root[data-theme="dark"] {
-    --bg: #141210; --surface: #1d1a17; --text: #f2eee9; --muted: #a39b92; --line: #2f2a25;
-    --accent: #fb923c; --accent-soft: #2a1b10; --chip: #27231f;
-    color-scheme: dark;
-  }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  .wrap { max-width: 860px; margin: 0 auto; padding: 32px 16px 64px; }
-  header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  h1 { margin: 0; font: 700 28px/1.2 Georgia, "Times New Roman", serif; }
-  h1 span { color: var(--accent); }
-  header nav { display: flex; gap: 14px; font-size: 14px; }
-  header nav a { color: var(--muted); }
-  .pitch { margin: 14px 0 6px; font-size: 18px; line-height: 1.5; }
-  .meta-line { color: var(--muted); font-size: 14px; margin: 0 0 20px; }
-  .filter { width: 100%; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--text); font: inherit; margin-bottom: 16px; }
-  .topics { display: grid; gap: 12px; }
-  details.topic { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
-  details.topic > summary { list-style: none; cursor: pointer; padding: 16px 20px; display: grid; gap: 4px; }
+  .tete { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 0 18px; padding-top: 14px; }
+  .tete .z-display { padding-bottom: 6px; }
+  .liens { display: flex; flex-wrap: wrap; gap: 0 18px; }
+  .pitch { margin: 10px 0 4px; font-size: 1.25rem; line-height: 1.35; max-width: 60ch; text-wrap: pretty; }
+  .meta-line { margin: 0 0 6px; }
+  .filter { margin-bottom: 6px; }
+  details.topic { border-top: 1px solid var(--filet); }
+  details.topic > summary { list-style: none; cursor: pointer; padding: 10px 0; display: grid; gap: 2px; min-height: var(--cible); }
   details.topic > summary::-webkit-details-marker { display: none; }
-  details.topic > summary:hover { background: var(--accent-soft); }
-  .tname { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); }
-  .thead { font: 700 18px/1.3 Georgia, "Times New Roman", serif; }
-  .tcount { font-size: 13px; color: var(--muted); }
-  .body { padding: 0 20px 18px; border-top: 1px solid var(--line); }
-  .overview { margin: 14px 0 0; }
-  .section { margin: 18px 0 0; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); }
-  .hl { border-top: 1px solid var(--line); padding: 12px 0 2px; }
-  .hl:first-of-type { border-top: 0; }
-  .hl h4 { margin: 0 0 4px; font-size: 16px; }
-  .hl.rel h4::before { content: "▶ "; color: var(--accent); }
-  .hl p { margin: 0 0 6px; }
-  .why { color: var(--muted); font-size: 14.5px; }
-  .why b { color: var(--text); }
-  .srcs { list-style: none; padding: 0; margin: 4px 0 0; display: grid; gap: 4px; font-size: 13.5px; }
-  .srcs a { color: var(--text); text-decoration: none; display: flex; gap: 8px; align-items: baseline; }
-  .srcs a:hover .t { text-decoration: underline; }
-  .tag { font-size: 11px; padding: 1px 7px; border-radius: 6px; background: var(--chip); color: var(--muted); white-space: nowrap; }
-  .sig { display: inline-block; margin-left: 6px; font-size: 11px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--line); color: var(--muted); }
+  details.topic > summary:hover .thead { text-decoration: underline 1px; text-underline-offset: 3px; }
+  .tname { color: var(--cat); }
+  .thead { font-size: var(--t-title); font-weight: 500; line-height: 1.15; text-wrap: balance; }
+  details.topic[open] .thead { font-size: var(--t-headline); font-weight: 400; line-height: 1.05; letter-spacing: -0.01em; }
+  .tcount { color: var(--gris); font-size: var(--t-meta); font-style: italic; }
+  .body { padding: 0 0 14px; }
+  .overview { margin: 6px 0 0; max-width: 68ch; }
+  .section { margin: 18px 0 6px; color: var(--cat); font-size: var(--t-label); font-weight: 500; text-transform: uppercase; letter-spacing: 0.08em; }
+  .hl { border-top: 1px solid var(--filet); padding: 12px 0 2px; }
+  .hl h4 { margin: 0 0 4px; font-size: var(--t-title); font-weight: 500; line-height: 1.15; }
+  .hl p { margin: 0 0 6px; max-width: 68ch; }
+  .why { color: var(--gris); }
+  .why b { color: var(--encre); font-weight: 500; }
+  .srcs { list-style: none; padding: 0; margin: 4px 0 0; display: grid; }
+  .srcs a { display: flex; gap: 10px; align-items: baseline; min-height: var(--cible); padding: 10px 0; border-top: 1px solid var(--filet); text-decoration: none; }
+  .srcs a:hover .t { text-decoration: underline 1px; text-underline-offset: 3px; }
+  .srcs .t { overflow-wrap: anywhere; }
+  .tag { color: var(--gris); font-size: var(--t-meta); white-space: nowrap; }
+  .sig { display: inline-block; margin-left: 8px; color: var(--cat); font-size: var(--t-label); font-weight: 500; text-transform: uppercase; letter-spacing: 0.08em; }
   .trends { margin: 6px 0 0; padding-left: 20px; }
-  .cta { margin-top: 32px; padding: 20px; border-radius: 14px; background: var(--accent-soft); border: 1px solid var(--line); }
-  .cta h2 { margin: 0 0 6px; font-size: 18px; }
-  .cta p { margin: 0; }
-  .empty { color: var(--muted); font-style: italic; }
-  footer { margin-top: 32px; color: var(--muted); font-size: 13px; }
+  .cta { margin-top: 28px; padding: 14px 0 0; border-top: 2px solid var(--encre); }
+  .cta h2 { margin: 0 0 6px; font-size: var(--t-headline); font-weight: 400; line-height: 1.05; letter-spacing: -0.01em; text-wrap: balance; }
+  .cta p { margin: 0; max-width: 68ch; }
+  .empty { color: var(--gris); font-style: italic; padding: 12px 0; margin: 0; }
+  .z-pied { margin-top: 18px; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <h1>Zimb <span>Veille</span></h1>
-    <nav><a href="sujets.html">Mes sujets</a><a href="./">Actualité</a></nav>
-  </header>
+<header class="z-mesure">
+  <nav class="z-bandeau" aria-label="Sites zimb">
+    <a class="z-logo" href="https://zimb.app/" aria-label="zimb., accueil"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 -1500 5369 1520"><path fill="currentColor" d="M117 0V-201L638 -838V-845H134V-1118H1054V-897L571 -280V-273H1073V0Z M1223.08 0V-1118H1572.08V0ZM1397.08 -1249Q1323.08 -1249 1270.08 -1298.5Q1217.08 -1348 1217.08 -1417Q1217.08 -1487 1270.08 -1536.0Q1323.08 -1585 1397.08 -1585Q1472.08 -1585 1525.08 -1536.5Q1578.08 -1488 1578.08 -1417Q1578.08 -1347 1525.08 -1298.0Q1472.08 -1249 1397.08 -1249Z M1721.1599999999999 0V-1118H2042.1599999999999L2062.16 -828H2038.1599999999999Q2064.16 -937 2115.66 -1004.0Q2167.16 -1071 2235.66 -1102.0Q2304.16 -1133 2380.16 -1133Q2500.16 -1133 2573.66 -1056.0Q2647.16 -979 2687.16 -804H2648.16Q2675.16 -921 2733.16 -994.0Q2791.16 -1067 2869.16 -1100.0Q2947.16 -1133 3031.16 -1133Q3136.16 -1133 3216.66 -1087.5Q3297.16 -1042 3343.16 -957.5Q3389.16 -873 3389.16 -754V0H3041.16V-675Q3041.16 -760 2996.66 -804.0Q2952.16 -848 2883.16 -848Q2834.16 -848 2797.66 -826.0Q2761.16 -804 2742.16 -764.5Q2723.16 -725 2723.16 -671V0H2388.16V-680Q2388.16 -757 2345.16 -802.5Q2302.16 -848 2232.16 -848Q2184.16 -848 2147.66 -826.0Q2111.16 -804 2090.66 -763.5Q2070.16 -723 2070.16 -664V0Z M4209.24 16Q4124.24 16 4061.74 -12.5Q3999.24 -41 3958.24 -86.0Q3917.24 -131 3895.24 -181H3883.24V0H3538.24V-1490H3887.24V-926H3895.24Q3916.24 -977 3956.74 -1024.0Q3997.24 -1071 4059.74 -1101.5Q4122.24 -1132 4211.24 -1132Q4329.24 -1132 4430.74 -1070.5Q4532.24 -1009 4594.74 -881.5Q4657.24 -754 4657.24 -558Q4657.24 -368 4597.24 -240.5Q4537.24 -113 4435.24 -48.5Q4333.24 16 4209.24 16ZM4090.24 -256Q4157.24 -256 4203.74 -293.5Q4250.24 -331 4274.24 -399.5Q4298.24 -468 4298.24 -558Q4298.24 -649 4274.24 -716.5Q4250.24 -784 4204.24 -821.5Q4158.24 -859 4090.24 -859Q4023.24 -859 3976.24 -822.5Q3929.24 -786 3904.24 -718.5Q3879.24 -651 3879.24 -558Q3879.24 -467 3904.24 -399.0Q3929.24 -331 3976.74 -293.5Q4024.24 -256 4090.24 -256Z"/><path fill="#20B2AA" d="M5008.32 21Q4928.32 21 4873.82 -32.5Q4819.32 -86 4819.32 -165Q4819.32 -245 4873.82 -298.5Q4928.32 -352 5008.32 -352Q5088.32 -352 5142.82 -298.5Q5197.32 -245 5197.32 -165Q5197.32 -86 5142.82 -32.5Q5088.32 21 5008.32 21Z"/></svg></a>
+    <span class="z-sites"><a href="https://tv.zimb.app/">Streaming</a><a href="https://play.zimb.app/">Jeux</a><a href="https://cine.zimb.app/">Ciné</a><a href="https://news.zimb.app/" aria-current="page">Actus</a></span>
+  </nav>
+  <div class="tete">
+    <h1 class="z-display">Veille</h1>
+    <nav class="liens" aria-label="Pages de la veille"><a class="z-action" href="sujets.html">Mes sujets</a><a class="z-action" href="./">Actualité</a></nav>
+  </div>
+</header>
 
+<main class="z-mesure">
   <p class="pitch">Chaque matin, ce qui a vraiment bougé sur votre sujet en IA : versions publiées, modèles, articles de recherche, avec les chiffres, le code et les poids publiés, et chaque affirmation sourcée.</p>
-  <p class="meta-line" id="meta">Chargement des exemples…</p>
+  <p class="meta-line z-meta" id="meta">Chargement des exemples…</p>
 
-  <input class="filter" id="filter" type="search" placeholder="Filtrer les sujets (agents, RAG, robotique…)" aria-label="Filtrer les sujets">
+  <input class="filter z-champ" id="filter" type="search" placeholder="Filtrer les sujets (agents, RAG, robotique…)" aria-label="Filtrer les sujets">
   <div class="topics" id="topics"></div>
 
   <div class="cta">
     <h2>Vous voulez la veille de votre sujet, chaque matin par e-mail ?</h2>
     <p>Zimb Veille est en test auprès d'ingénieurs et de chercheurs en IA. Écrivez-nous pour en faire partie.</p>
   </div>
+</main>
 
-  <footer>
-    Synthèses générées par Claude (Anthropic) à partir de sources publiques : arXiv, Hugging Face (articles et modèles),
-    versions GitHub, blogs des labos et Hacker News. Les résultats de recherche sont des affirmations des auteurs :
-    vérifiez dans les sources avant de vous appuyer dessus.
-  </footer>
-</div>
+<footer class="z-pied z-mesure">
+  <p>Synthèses générées par Claude (Anthropic) à partir de sources publiques : arXiv, Hugging Face (articles et modèles),
+  versions GitHub, blogs des labos et Hacker News. Les résultats de recherche sont des affirmations des auteurs :
+  vérifiez dans les sources avant de vous appuyer dessus.</p>
+</footer>
 
 <script>
   const $ = (id) => document.getElementById(id);
@@ -123,7 +110,7 @@
       const n = (c.releases?.length || 0) + (c.highlights?.length || 0);
       return `<details class="topic">
         <summary>
-          <span class="tname">${esc(t.name)}</span>
+          <span class="tname z-label">${esc(t.name)}</span>
           <span class="thead">${esc(c.headline)}</span>
           <span class="tcount">${plural(c.releases?.length || 0, "sortie")} · ${plural(c.highlights?.length || 0, "avancée")} · ${plural(t.n_items, "source")} examinées</span>
         </summary>
@@ -132,15 +119,23 @@
     }).join("") : `<p class="empty">Aucun sujet ne correspond.</p>`;
   }
 
+  // Sans exemples, le champ de filtre et la liste vide n'ont rien à montrer : on les masque
+  const sansExemples = (texte) => {
+    $("meta").textContent = texte;
+    $("filter").hidden = true;
+    $("topics").hidden = true;
+  };
+
   fetch("exemples.json", { cache: "no-cache" })
     .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
     .then((d) => {
-      all = d.topics;
+      all = d.topics || [];
+      if (!all.length) return sansExemples("Les exemples ne sont pas encore disponibles.");
       const when = new Date(d.generated_at).toLocaleString("fr-FR", { dateStyle: "long", timeStyle: "short" });
       $("meta").textContent = `${plural(all.length, "sujet")} · sources des ${d.days} derniers jours · générés le ${when}`;
       render();
     })
-    .catch(() => { $("meta").textContent = "Les exemples ne sont pas encore disponibles."; });
+    .catch(() => sansExemples("Les exemples ne sont pas encore disponibles."));
 
   $("filter").addEventListener("input", (e) => render(e.target.value));
 </script>
