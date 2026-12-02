@@ -175,9 +175,11 @@ def mesurer_principal(modele: str, resultats: list[dict], prompts: list[dict], r
     m = {"modele": modele, "n": len(prompts), "ok": 0, "ids": 0, "inconnues": 0, "nouvelles": 0, "rattach": 0,
          "acc_r": [0, 0], "acc_g": [0, 0], "doublons": 0, "latences": [], "extraits": [], "evolutions": [],
          "erreurs": [], "exemples_doublons": [], "relus": 0, "refuses": 0, "refus": [], "relecture_ko": 0,
-         "sans_preuve": 0}
+         "sans_preuve": 0, "tok_in": 0, "tok_out": 0}
     for res, prompt, ref in zip(resultats, prompts, refs):
         m["latences"].append(res["latence"])
+        m["tok_in"] += (res.get("usage") or {}).get("input_tokens") or 0     # comptés même si la réponse est rejetée
+        m["tok_out"] += (res.get("usage") or {}).get("output_tokens") or 0
         if not res["ok"]:
             m["erreurs"].append(f"{prompt['fichier'].rsplit('/', 1)[-1]} : {res['erreur']}")
             continue
@@ -240,8 +242,9 @@ def rapport_principal(mesures: list[dict], reference: str, prompts: list[dict]) 
         f"histoire déjà suivie (similarité ≥ {SEUIL_DOUBLON:.2f}, seuil du rattachement automatique).",
         "",
         "| Modèle | JSON valide | Ids d'articles invalides | Histoires inconnues | Nouvelles / rattachements "
-        "| Accord rattachements | Accord global | Doublons probables | Refusés à la relecture | Latence moy. (max) |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| Accord rattachements | Accord global | Doublons probables | Refusés à la relecture | Latence moy. (max) "
+        "| Tokens entrée / sortie |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for m in mesures:
         lat = m["latences"]
@@ -251,12 +254,14 @@ def rapport_principal(mesures: list[dict], reference: str, prompts: list[dict]) 
             f"| {nom_ligne(m['modele'], reference)} | {pct(m['ok'], m['n'])} | {m['ids']} | {m['inconnues']} "
             f"| {m['nouvelles']} / {m['rattach']} | {pct(*m['acc_r'])} | {pct(*m['acc_g'])} "
             f"| {m['doublons']} / {m['nouvelles']} | {relecture} "
-            f"| {sum(lat) / max(len(lat), 1):.0f} s ({max(lat, default=0):.0f} s) |")
+            f"| {sum(lat) / max(len(lat), 1):.0f} s ({max(lat, default=0):.0f} s) "
+            f"| {m['tok_in']:,} / {m['tok_out']:,} |".replace(",", " "))
     lignes += ["", "Accord rattachements : part des articles que la référence rattache à une histoire suivie, "
                "rattachés à la même histoire. Accord global : même sort (écarté, nouvelle histoire ou même histoire "
                "suivie) sur tous les articles. Calculés sur les prompts où les deux réponses sont valides. "
                "Refusés à la relecture : textes (nouvelle histoire, nouveau titre, évolution) qu'un autre modèle a "
-               "jugés infidèles aux extraits, et que le worker n'aurait donc pas publiés."]
+               "jugés infidèles aux extraits, et que le worker n'aurait donc pas publiés. Tokens : appel principal seul "
+               "(sans la relecture), raisonnement compris ; coût = tokens × prix du modèle."]
     for m in mesures:
         lignes += ["", f"### `{m['modele']}`", ""]
         lignes += [f"- {e}" for e in m["extraits"]] or ["- (aucune nouvelle histoire)"]
