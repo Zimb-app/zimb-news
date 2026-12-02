@@ -1,152 +1,133 @@
 <!doctype html>
-<html lang="fr">
+<html lang="fr" data-cat="news">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Zimb Veille</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Veille · zimb.</title>
 <meta name="description" content="Veille IA sur des sujets tech et science : synthèses des 1 à 3 derniers jours et questions libres, à partir d'arXiv, Hugging Face et Hacker News.">
 <meta name="robots" content="noindex">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23c2410c'/><path d='M9 10h14L9 22h14' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<meta name="theme-color" content="#FFFCF0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#100F0F" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="https://api.zimb.app/design/logo-icone.svg" type="image/svg+xml">
+<link rel="stylesheet" href="https://api.zimb.app/design/zimb.css">
 <style>
-  :root {
-    --bg: #faf8f5; --surface: #ffffff; --text: #1c1917; --muted: #6b645d; --line: #e7e2db;
-    --accent: #c2410c; --accent-soft: #fff1e8; --chip: #f3efe9; --ok: #15803d; --err: #b91c1c;
-    color-scheme: light;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) {
-      --bg: #141210; --surface: #1d1a17; --text: #f2eee9; --muted: #a39b92; --line: #2f2a25;
-      --accent: #fb923c; --accent-soft: #2a1b10; --chip: #27231f; --ok: #4ade80; --err: #f87171;
-      color-scheme: dark;
-    }
-  }
-  :root[data-theme="dark"] {
-    --bg: #141210; --surface: #1d1a17; --text: #f2eee9; --muted: #a39b92; --line: #2f2a25;
-    --accent: #fb923c; --accent-soft: #2a1b10; --chip: #27231f; --ok: #4ade80; --err: #f87171;
-    color-scheme: dark;
-  }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  .wrap { max-width: 820px; margin: 0 auto; padding: 32px 16px 64px; }
-  header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  h1 { margin: 0; font: 700 28px/1.2 Georgia, "Times New Roman", serif; }
-  h1 span { color: var(--accent); }
-  header a { color: var(--muted); font-size: 14px; }
-  .lede { color: var(--muted); margin: 8px 0 24px; font-size: 15px; }
-  .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; margin-bottom: 16px; }
-  .panel h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
-  label { display: block; font-size: 14px; color: var(--muted); margin: 8px 0 4px; }
-  input, textarea {
-    width: 100%; padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px;
-    background: var(--bg); color: var(--text); font: inherit;
-  }
-  textarea { resize: vertical; min-height: 64px; }
-  input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
-  button {
-    border: 0; background: var(--accent); color: #fff; border-radius: 10px; padding: 9px 16px;
-    font: 600 14px/1.2 inherit; cursor: pointer;
-  }
-  button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--line); }
-  button:disabled { opacity: 0.55; cursor: progress; }
-  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
-  .row input { flex: 1 1 220px; width: auto; }
-  .note { font-size: 13px; color: var(--muted); }
-  .note.ok { color: var(--ok); } .note.err { color: var(--err); }
-  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  body { padding-bottom: 40px; }
+  .tete { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 0 18px; padding-top: 14px; }
+  .tete .z-display { padding-bottom: 6px; }
+  .liens { display: flex; flex-wrap: wrap; gap: 0 18px; }
+  .lede { margin: 2px 0 0; max-width: 68ch; }
+  .panel { border-bottom: 2px solid var(--encre); padding: 18px 0 14px; }
+  .panel h2 { margin: 0 0 6px; }
+  label { display: block; margin: 14px 0 0; color: var(--gris); }
+  textarea.z-champ { resize: vertical; min-height: 72px; }
+  .row { display: flex; gap: 10px 16px; align-items: flex-end; flex-wrap: wrap; margin-top: 10px; }
+  .row .z-champ { flex: 1 1 220px; width: auto; }
+  .z-bouton:disabled { color: var(--gris); border-color: var(--gris); background: transparent; cursor: progress; }
+  .note { margin: 8px 0 0; font-size: var(--t-meta); font-style: italic; color: var(--gris); }
+  .note.ok { color: var(--encre); }
+  .note.err { color: var(--encre); font-style: normal; font-weight: 500; }
+  .chips { display: flex; flex-wrap: wrap; gap: 0 22px; }
   .chip {
-    border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 999px;
-    padding: 5px 12px; font: 500 14px/1.3 inherit; cursor: pointer;
+    display: inline-flex; align-items: center; min-height: var(--cible);
+    border: 0; border-bottom: 2px solid transparent; background: none; padding: 0; cursor: pointer;
+    color: var(--encre); font: 400 var(--t-body) / 1.2 var(--serif); text-align: left;
   }
-  .chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
-  details.new summary { cursor: pointer; color: var(--accent); font-weight: 600; font-size: 14px; margin-top: 12px; }
-  .tabs { display: flex; gap: 6px; }
-  .tab { background: var(--chip); color: var(--text); border: 1px solid var(--line); }
-  .tab[aria-pressed="true"] { background: var(--text); color: var(--bg); border-color: var(--text); }
-  .digest h3 { margin: 6px 0 8px; font: 700 22px/1.25 Georgia, "Times New Roman", serif; }
-  .digest .overview { margin: 0 0 14px; }
-  .hl { border-top: 1px solid var(--line); padding: 14px 0 4px; }
-  .hl h4 { margin: 0 0 6px; font-size: 17px; }
-  .hl p { margin: 0 0 6px; }
-  .why { color: var(--muted); font-size: 14.5px; }
-  .why b { color: var(--text); }
-  .srcs { list-style: none; padding: 0; margin: 6px 0 0; display: grid; gap: 4px; font-size: 14px; }
-  .srcs a { color: var(--text); text-decoration: none; display: flex; gap: 8px; align-items: baseline; }
-  .srcs a:hover .t { text-decoration: underline; }
-  .tag { font-size: 11.5px; padding: 1px 7px; border-radius: 6px; background: var(--chip); color: var(--muted); white-space: nowrap; }
-  .tag.arXiv { background: #fee2e2; color: #991b1b; }
-  .tag.HF { background: #fef3c7; color: #92400e; }
-  .tag.HN { background: #ffedd5; color: #9a3412; }
-  .tag.GH { background: #e0e7ff; color: #3730a3; }
-  .tag.BL { background: #dcfce7; color: #166534; }
-  .sig { display: inline-block; margin-left: 6px; font-size: 11.5px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--line); color: var(--muted); }
-  .section { margin: 18px 0 0; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); }
-  .hl.rel h4::before { content: "▶ "; color: var(--accent); }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) .tag.arXiv { background: #450a0a; color: #fecaca; }
-    :root:not([data-theme="light"]) .tag.HF { background: #451a03; color: #fde68a; }
-    :root:not([data-theme="light"]) .tag.HN { background: #431407; color: #fed7aa; }
-    :root:not([data-theme="light"]) .tag.GH { background: #1e1b4b; color: #c7d2fe; }
-    :root:not([data-theme="light"]) .tag.BL { background: #052e16; color: #bbf7d0; }
+  .chip:hover { text-decoration: underline 1px; text-underline-offset: 3px; }
+  .chip[aria-pressed="true"] { border-bottom-color: var(--encre); }
+  details.new summary {
+    display: inline-flex; align-items: center; min-height: var(--cible); margin-top: 4px; cursor: pointer; list-style: none;
+    font-size: var(--t-label); font-weight: 500; text-transform: uppercase; letter-spacing: 0.08em;
   }
-  .trends { margin: 14px 0 0; padding-left: 20px; }
-  .meta { font-size: 13px; color: var(--muted); display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-top: 14px; }
-  .answer { white-space: pre-wrap; margin: 12px 0 0; }
-  .answer sup a { color: var(--accent); text-decoration: none; font-weight: 600; }
-  .loading { color: var(--muted); font-style: italic; }
+  details.new summary::-webkit-details-marker { display: none; }
+  details.new summary:hover { text-decoration: underline 1px; text-underline-offset: 3px; }
+  .entete-synthese { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 0 18px; }
+  .tabs { border-bottom: 0; }
+  .tab[aria-pressed="true"] { color: var(--encre); border-bottom-color: var(--encre); }
+  .digest h3 { margin: 10px 0 8px; font-size: var(--t-headline); font-weight: 400; line-height: 1.05; letter-spacing: -0.01em; text-wrap: balance; }
+  .digest .overview { margin: 0 0 14px; max-width: 68ch; }
+  .hl { border-top: 1px solid var(--filet); padding: 12px 0 4px; }
+  .hl h4 { margin: 0 0 4px; font-size: var(--t-title); font-weight: 500; line-height: 1.15; }
+  .hl p { margin: 0 0 6px; max-width: 68ch; }
+  .why { color: var(--gris); }
+  .why b { color: var(--encre); font-weight: 500; }
+  .srcs { list-style: none; padding: 0; margin: 4px 0 0; display: grid; }
+  .srcs a { display: flex; gap: 10px; align-items: baseline; min-height: var(--cible); padding: 10px 0; border-top: 1px solid var(--filet); text-decoration: none; }
+  .srcs a:hover .t { text-decoration: underline 1px; text-underline-offset: 3px; }
+  .srcs .t { overflow-wrap: anywhere; }
+  .tag { color: var(--gris); font-size: var(--t-meta); white-space: nowrap; }
+  .sig { display: inline-block; margin-left: 8px; color: var(--cat); font-size: var(--t-label); font-weight: 500; text-transform: uppercase; letter-spacing: 0.08em; }
+  .section { margin: 18px 0 6px; color: var(--cat); font-size: var(--t-label); font-weight: 500; text-transform: uppercase; letter-spacing: 0.08em; }
+  .trends { margin: 8px 0 0; padding-left: 20px; }
+  .meta { display: flex; gap: 8px 14px; flex-wrap: wrap; align-items: center; margin-top: 14px; color: var(--gris); font-size: var(--t-meta); font-style: italic; }
+  .answer { white-space: pre-wrap; margin: 12px 0 0; max-width: 68ch; }
+  .answer sup { line-height: 0; }
+  .answer sup a {
+    display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 24px; margin: 0 2px;
+    font-family: var(--mono); font-size: 0.8rem; color: var(--cat); text-decoration: none;
+  }
+  .answer sup a:hover { text-decoration: underline 1px; }
+  .loading { color: var(--gris); font-style: italic; }
   .hidden { display: none !important; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <h1>Zimb <span>Veille</span></h1>
-    <nav style="display:flex;gap:14px;font-size:14px"><a href="exemples.html">Exemples</a><a href="./">Actualité</a></nav>
-  </header>
-  <p class="lede">Veille IA pour ingénieurs et chercheurs : créez un sujet, l'IA en fait la synthèse sur 1 à 3 jours (versions GitHub, modèles Hugging Face, annonces des labos, articles arXiv, Hacker News), en signalant le code et les poids publiés, et répond à vos questions en citant ses sources.</p>
+<header class="z-mesure">
+  <nav class="z-bandeau" aria-label="Sites zimb">
+    <a class="z-logo" href="https://zimb.app/" aria-label="zimb., accueil"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 -1500 5369 1520"><path fill="currentColor" d="M117 0V-201L638 -838V-845H134V-1118H1054V-897L571 -280V-273H1073V0Z M1223.08 0V-1118H1572.08V0ZM1397.08 -1249Q1323.08 -1249 1270.08 -1298.5Q1217.08 -1348 1217.08 -1417Q1217.08 -1487 1270.08 -1536.0Q1323.08 -1585 1397.08 -1585Q1472.08 -1585 1525.08 -1536.5Q1578.08 -1488 1578.08 -1417Q1578.08 -1347 1525.08 -1298.0Q1472.08 -1249 1397.08 -1249Z M1721.1599999999999 0V-1118H2042.1599999999999L2062.16 -828H2038.1599999999999Q2064.16 -937 2115.66 -1004.0Q2167.16 -1071 2235.66 -1102.0Q2304.16 -1133 2380.16 -1133Q2500.16 -1133 2573.66 -1056.0Q2647.16 -979 2687.16 -804H2648.16Q2675.16 -921 2733.16 -994.0Q2791.16 -1067 2869.16 -1100.0Q2947.16 -1133 3031.16 -1133Q3136.16 -1133 3216.66 -1087.5Q3297.16 -1042 3343.16 -957.5Q3389.16 -873 3389.16 -754V0H3041.16V-675Q3041.16 -760 2996.66 -804.0Q2952.16 -848 2883.16 -848Q2834.16 -848 2797.66 -826.0Q2761.16 -804 2742.16 -764.5Q2723.16 -725 2723.16 -671V0H2388.16V-680Q2388.16 -757 2345.16 -802.5Q2302.16 -848 2232.16 -848Q2184.16 -848 2147.66 -826.0Q2111.16 -804 2090.66 -763.5Q2070.16 -723 2070.16 -664V0Z M4209.24 16Q4124.24 16 4061.74 -12.5Q3999.24 -41 3958.24 -86.0Q3917.24 -131 3895.24 -181H3883.24V0H3538.24V-1490H3887.24V-926H3895.24Q3916.24 -977 3956.74 -1024.0Q3997.24 -1071 4059.74 -1101.5Q4122.24 -1132 4211.24 -1132Q4329.24 -1132 4430.74 -1070.5Q4532.24 -1009 4594.74 -881.5Q4657.24 -754 4657.24 -558Q4657.24 -368 4597.24 -240.5Q4537.24 -113 4435.24 -48.5Q4333.24 16 4209.24 16ZM4090.24 -256Q4157.24 -256 4203.74 -293.5Q4250.24 -331 4274.24 -399.5Q4298.24 -468 4298.24 -558Q4298.24 -649 4274.24 -716.5Q4250.24 -784 4204.24 -821.5Q4158.24 -859 4090.24 -859Q4023.24 -859 3976.24 -822.5Q3929.24 -786 3904.24 -718.5Q3879.24 -651 3879.24 -558Q3879.24 -467 3904.24 -399.0Q3929.24 -331 3976.74 -293.5Q4024.24 -256 4090.24 -256Z"/><path fill="#20B2AA" d="M5008.32 21Q4928.32 21 4873.82 -32.5Q4819.32 -86 4819.32 -165Q4819.32 -245 4873.82 -298.5Q4928.32 -352 5008.32 -352Q5088.32 -352 5142.82 -298.5Q5197.32 -245 5197.32 -165Q5197.32 -86 5142.82 -32.5Q5088.32 21 5008.32 21Z"/></svg></a>
+    <span class="z-sites"><a href="https://tv.zimb.app/">Streaming</a><a href="https://play.zimb.app/">Jeux</a><a href="https://cine.zimb.app/">Ciné</a><a href="https://news.zimb.app/" aria-current="page">Actus</a></span>
+  </nav>
+  <div class="tete">
+    <h1 class="z-display">Veille</h1>
+    <nav class="liens" aria-label="Pages de la veille"><a class="z-action" href="exemples.html">Exemples</a><a class="z-action" href="./">Actualité</a></nav>
+  </div>
+  <p class="lede z-meta">Veille IA pour ingénieurs et chercheurs : créez un sujet, l'IA en fait la synthèse sur 1 à 3 jours (versions GitHub, modèles Hugging Face, annonces des labos, articles arXiv, Hacker News), en signalant le code et les poids publiés, et répond à vos questions en citant ses sources.</p>
+</header>
 
+<main class="z-mesure">
   <section class="panel" id="keyPanel">
-    <h2>Clé d'accès</h2>
+    <h2 class="z-rubrique-titre"><span class="z-trait"></span>Clé d'accès</h2>
     <div class="row">
-      <input id="key" type="password" placeholder="zn_…" autocomplete="off" spellcheck="false" aria-label="Clé d'accès">
-      <button id="saveKey" type="button">Enregistrer</button>
+      <input class="z-champ" id="key" type="password" placeholder="zn_…" autocomplete="off" spellcheck="false" aria-label="Clé d'accès">
+      <button class="z-bouton" id="saveKey" type="button">Enregistrer</button>
     </div>
     <p class="note" id="keyNote">La clé reste dans ce navigateur et n'est envoyée qu'à l'API de veille.</p>
   </section>
 
   <section class="panel hidden" id="topicsPanel">
-    <h2>Sujets</h2>
+    <h2 class="z-rubrique-titre"><span class="z-trait"></span>Sujets</h2>
     <div class="chips" id="topics"></div>
     <details class="new" id="newTopic">
       <summary>+ Nouveau sujet</summary>
-      <label for="tName">Nom</label>
-      <input id="tName" maxlength="120" placeholder="Ex. : Fusion nucléaire, petits modèles de langage, CRISPR…">
-      <label for="tDesc">Précisions (facultatif)</label>
-      <textarea id="tDesc" maxlength="600" placeholder="Ce qui vous intéresse précisément, ce qui est hors sujet…"></textarea>
-      <div class="row"><button id="createTopic" type="button">Créer le sujet</button><span class="note" id="createNote"></span></div>
+      <label class="z-label" for="tName">Nom</label>
+      <input class="z-champ" id="tName" maxlength="120" placeholder="Ex. : Fusion nucléaire, petits modèles de langage, CRISPR…">
+      <label class="z-label" for="tDesc">Précisions (facultatif)</label>
+      <textarea class="z-champ" id="tDesc" maxlength="600" placeholder="Ce qui vous intéresse précisément, ce qui est hors sujet…"></textarea>
+      <div class="row"><button class="z-bouton" id="createTopic" type="button">Créer le sujet</button><span class="note" id="createNote"></span></div>
     </details>
   </section>
 
   <section class="panel hidden" id="digestPanel">
-    <div class="row" style="justify-content: space-between; margin-top: 0;">
-      <h2 style="margin: 0;" id="topicTitle"></h2>
-      <div class="tabs" role="group" aria-label="Période">
-        <button class="tab" data-days="1" type="button">24 h</button>
-        <button class="tab" data-days="2" type="button">2 jours</button>
-        <button class="tab" data-days="3" type="button">3 jours</button>
+    <div class="entete-synthese">
+      <h2 class="z-rubrique-titre"><span class="z-trait"></span><span id="topicTitle"></span></h2>
+      <div class="tabs z-onglets" role="group" aria-label="Période">
+        <button class="tab z-onglet" data-days="1" type="button">24 h</button>
+        <button class="tab z-onglet" data-days="2" type="button">2 jours</button>
+        <button class="tab z-onglet" data-days="3" type="button">3 jours</button>
       </div>
     </div>
     <div class="digest" id="digest"></div>
   </section>
 
   <section class="panel hidden" id="askPanel">
-    <h2>Poser une question</h2>
-    <div class="row" style="margin-top: 0;">
-      <input id="question" maxlength="500" placeholder="Ex. : Quelles avancées sur la correction d'erreurs cette semaine ?">
-      <button id="ask" type="button">Demander</button>
+    <h2 class="z-rubrique-titre"><span class="z-trait"></span>Poser une question</h2>
+    <div class="row">
+      <input class="z-champ" id="question" maxlength="500" placeholder="Ex. : Quelles avancées sur la correction d'erreurs cette semaine ?" aria-label="Question">
+      <button class="z-bouton" id="ask" type="button">Demander</button>
     </div>
     <div id="answer"></div>
   </section>
-</div>
+</main>
 
 <script>
   const API = "https://tsjehdeifdpdzyzzdhup.supabase.co/functions/v1/news-api";
@@ -300,7 +281,7 @@
         <div class="meta">
           <span>Générée ${ago(d.generated_at)}${d.cached ? " (en cache)" : ""} · ${d.n_items} sources examinées</span>
           ${c.errors?.length ? `<span class="note err">${esc(c.errors.join(", "))}</span>` : ""}
-          <button class="ghost" id="regen" type="button">Régénérer</button>
+          <button class="z-bouton" id="regen" type="button">Régénérer</button>
         </div>`;
       $("regen").addEventListener("click", () => loadDigest(true));
       if (!d.cached) refreshUsage();
