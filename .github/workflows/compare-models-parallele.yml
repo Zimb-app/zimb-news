@@ -21,6 +21,9 @@ on:
       relecteurs:
         description: "Relecteurs des textes de chaque modèle (vide = PREFERES_* de production encore disponibles)"
         default: ""
+      fournisseurs:
+        description: "Fournisseurs préférés par modèle, ex. openai/gpt-6-luna=openai/flex|openai (vide = répartition d'OpenRouter)"
+        default: ""
       variantes:
         description: "Appel principal : brut, rangé (comme la production), économe (manifeste figé en cache + articles isolés à extrait court), séparées par des virgules"
         default: "brut"
@@ -95,6 +98,7 @@ jobs:
           ETAPE: ${{ inputs.etape }}
           RELECTEURS: ${{ inputs.relecteurs }}
           VARIANTES: ${{ inputs.variantes }}
+          FOURNISSEURS_OPENROUTER: ${{ inputs.fournisseurs }}
           AVANT: ${{ needs.preparer.outputs.avant }}
           PAUSE: ${{ needs.preparer.outputs.pause }}
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}

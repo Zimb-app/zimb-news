@@ -460,6 +460,14 @@ MANIFESTE_OPENROUTER = (os.environ.get("MANIFESTE_OPENROUTER") or "reduit").stri
 # ISOLES_CHARS : longueur de l'extrait des articles isolés (seuls dans leur paquet, sans reprise ni histoire proche :
 #   la plupart sont écartés par l'appel principal) ; 0 (défaut) = extrait normal. ISOLE_SIM : ressemblance maximale avec
 #   une histoire suivie pour qu'un article soit jugé isolé.
+# FOURNISSEURS_OPENROUTER : fournisseurs préférés par modèle, « modèle=fournisseur|fournisseur ; … », par exemple
+#   « openai/gpt-6-luna=openai/flex|openai ». Un même fournisseur à chaque appel garde son cache (chacun a le sien :
+#   OpenRouter répartit sinon entre OpenAI, Azure, Vertex, Bedrock) ; « flex » d'OpenAI coûte moitié prix, plus lent.
+#   Préférence seulement : si aucun ne répond, OpenRouter passe aux autres.
+FOURNISSEURS_OPENROUTER = {m.strip(): [f.strip() for f in fs.split("|") if f.strip()]
+                           for m, _, fs in (x.partition("=") for x in
+                                            (os.environ.get("FOURNISSEURS_OPENROUTER") or "").split(";"))
+                           if m.strip() and fs.strip()}
 ISOLES_CHARS = int(os.environ.get("ISOLES_CHARS") or 0)
 ISOLE_SIM = float(os.environ.get("ISOLE_SIM") or 0.55)
 PAQUET_SIM = float(os.environ.get("PAQUET_SIM") or 0.62)              # ressemblance article ↔ paquet pour les ranger ensemble
@@ -847,6 +855,8 @@ def _meme_modele(a: str, b: str) -> bool:
 
 def _cumuler(total: dict, usage: dict) -> None:
     total["model"] = usage.get("model") or total["model"]
+    if usage.get("fournisseur"):
+        total["fournisseur"] = usage["fournisseur"]
     for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
         total[k] += usage.get(k) or 0
 
@@ -947,7 +957,9 @@ def _requete_openrouter(system: str, texte: str | list[dict], schema: dict, purp
                        else [{"role": "user", "content": [b]} for b in texte]),
         "response_format": {"type": "json_schema",
                             "json_schema": {"name": f"zimb_news_{purpose}", "strict": True, "schema": schema}},
-        "provider": {"require_parameters": True},   # seulement les fournisseurs qui appliquent le schéma
+        "provider": {"require_parameters": True,   # seulement les fournisseurs qui appliquent le schéma
+                     **({"order": FOURNISSEURS_OPENROUTER[modeles[0]], "allow_fallbacks": True}
+                        if modeles[0] in FOURNISSEURS_OPENROUTER else {})},
         **parametres_sortie(purpose, modeles),
     }
     headers = {"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"}
@@ -993,7 +1005,9 @@ def _requete_openrouter(system: str, texte: str | list[dict], schema: dict, purp
     usage = {"model": modele, "input_tokens": max(int(u.get("prompt_tokens") or 0) - lus - ecrits, 0),
              "output_tokens": int(u.get("completion_tokens") or 0), "cache_read_tokens": lus,
              "cache_write_tokens": ecrits}
-    log(f"  {purpose} : réponse de {modele} en {duree:.0f} s "
+    fournisseur = corps.get("provider") or "?"
+    usage["fournisseur"] = fournisseur
+    log(f"  {purpose} : réponse de {modele} ({fournisseur}) en {duree:.0f} s "
         f"({usage['input_tokens']} tokens en entrée" + (f", {lus} lus dans le cache" if lus else "")
         + (f", {ecrits} écrits dans le cache" if ecrits else "") + f", {usage['output_tokens']} en sortie)")
     choix = (corps.get("choices") or [{}])[0]
