@@ -72,9 +72,12 @@ def premieres_vues(http: httpx.Client, ids: list[int]) -> dict[int, dt.datetime]
 
 def preparer_prompts(http: httpx.Client, n: int, threads: list[dict], known_tags: list[dict],
                      rangement: bool = False, avant: dt.datetime | None = None,
-                     premiere_vue: dict[int, dt.datetime] | None = None) -> list[dict]:
+                     premiere_vue: dict[int, dt.datetime] | None = None, econome: bool = False) -> list[dict]:
     """Prompts des N dernières fenêtres déjà traitées par le worker, construits comme dans un passage.
     rangement : ajoute la variante rangée (articles par paquets de proximité, manifeste réduit aux candidates).
+    econome : ajoute la variante économe : articles rangés de même, articles isolés à extrait court (ISOLES_CHARS),
+    et manifeste complet figé à la première fenêtre puis prolongé d'un journal, comme le worker avec
+    MANIFESTE_OPENROUTER=fige : le début des prompts est identique d'une fenêtre à l'autre (cache du fournisseur).
     avant : seulement les fenêtres finies à cette heure (des jobs lancés en parallèle rejouent ainsi les mêmes).
     premiere_vue : si donné, chaque fenêtre ne voit que les histoires qui existaient quand le worker l'a traitée."""
     maintenant = dt.datetime.now(dt.timezone.utc)
@@ -86,6 +89,7 @@ def preparer_prompts(http: httpx.Client, n: int, threads: list[dict], known_tags
         return []
     ignorees = w.sources_ignorees(http)
     prompts = []
+    fige: dict = {}   # variante économe : manifeste figé, journal et état, prolongés de fenêtre en fenêtre
     with tempfile.TemporaryDirectory() as tmp:
         for chemin, _, fin in choisis:
             # first_seen = fin de la fenêtre du passage qui a créé l'histoire (souvent plusieurs fichiers) : celles du
@@ -109,7 +113,7 @@ def preparer_prompts(http: httpx.Client, n: int, threads: list[dict], known_tags
                 "principal": w.prompt_blocks(manifeste, [], w.articles_texte(envoyes, probe_of), False),
                 "tri": w.prompt_tri(a_trier, vues),
             })
-            if rangement and ks and routing["A"] is not None:   # mêmes articles, rangés comme dans le worker
+            if (rangement or econome) and ks and routing["A"] is not None:   # mêmes articles, rangés comme le worker
                 ordre, paquets_k = w.ranger(ks, routing["A"], routing["S"], vues, routing["probes"])
                 position = {k: i for i, k in enumerate(ordre)}
                 paquets = [{"ids": [position[k] for k in p["ks"]], "candidates": p["candidates"]} for p in paquets_k]
@@ -121,6 +125,22 @@ def preparer_prompts(http: httpx.Client, n: int, threads: list[dict], known_tags
                     "articles": envoyes_r, "n_paquets": len(paquets), "n_histoires": len(retenues),
                     "principal": w.prompt_blocks(manif_r["texte"], [],
                                                  w.articles_texte(envoyes_r, probe_r, paquets=paquets), False)}
+                if econome:
+                    if not fige:
+                        texte, etat = w.construire_manifeste(vues, known_tags, maintenant)
+                        fige.update(texte=texte, etat=etat, journal=[])
+                    else:   # histoires apparues depuis la fenêtre précédente : nouvelle entrée de journal
+                        ajout, fige["etat"] = w.journal_depuis(fige["etat"], vues, maintenant)
+                        if ajout:
+                            fige["journal"].append(ajout)
+                    isoles = w.articles_isoles(ordre, paquets_k, articles, routing["S"], routing["probes"])
+                    texte_e = w.articles_texte(envoyes_r, probe_r, paquets=paquets, isoles=isoles)
+                    prompts[-1]["économe"] = {
+                        "articles": envoyes_r, "isoles": [envoyes_r[i]["url"] for i in isoles],
+                        "principal": w.prompt_blocks(fige["texte"], list(fige["journal"]), texte_e, True),
+                        "car": len(fige["texte"]) + sum(map(len, fige["journal"])) + len(texte_e),
+                        "car_rangé": len(manif_r["texte"]) + len(w.articles_texte(envoyes_r, probe_r,
+                                                                                  paquets=paquets))}
             w.log(f"Fenêtre {fin:%d/%m %H:%M} UTC : {len(envoyes)} article(s) pour l'appel principal "
                   f"(dont {len(probe_of)} sonde(s)), {len(a_trier)} pour le tri ; "
                   f"{len(threads) - len(vues)} histoire(s) apparue(s) depuis, retirée(s) du manifeste")
@@ -199,13 +219,15 @@ def mesurer_principal(modele: str, resultats: list[dict], prompts: list[dict], r
     m = {"modele": modele, "n": len(prompts), "ok": 0, "ids": 0, "inconnues": 0, "nouvelles": 0, "rattach": 0,
          "acc_r": [0, 0], "acc_g": [0, 0], "doublons": 0, "latences": [], "extraits": [], "evolutions": [],
          "erreurs": [], "exemples_doublons": [], "relus": 0, "refuses": 0, "refus": [], "relecture_ko": 0,
-         "sans_preuve": 0, "tok_in": 0, "tok_out": 0}
+         "sans_preuve": 0, "tok_in": 0, "tok_out": 0, "tok_cache": 0, "tok_ecrit": 0}
     tous = histoires
     for res, prompt, ref in zip(resultats, prompts, refs):
         histoires = prompt.get("histoires", tous)
         m["latences"].append(res["latence"])
         m["tok_in"] += (res.get("usage") or {}).get("input_tokens") or 0     # comptés même si la réponse est rejetée
         m["tok_out"] += (res.get("usage") or {}).get("output_tokens") or 0
+        m["tok_cache"] += (res.get("usage") or {}).get("cache_read_tokens") or 0
+        m["tok_ecrit"] += (res.get("usage") or {}).get("cache_write_tokens") or 0
         if not res["ok"]:
             m["erreurs"].append(f"{prompt['fichier'].rsplit('/', 1)[-1]} : {res['erreur']}")
             continue
@@ -259,6 +281,24 @@ def doublons_probables(groupes: list[dict], threads: list[dict]) -> dict:
     return {id(g): (float(S[k].max()), threads[int(S[k].argmax())]["title"]) for k, g in enumerate(groupes)}
 
 
+def cout(m: dict) -> str:
+    """Coût de l'appel principal au tarif du catalogue OpenRouter (entrée, lecture et écriture du cache, sortie)."""
+    try:
+        fiche = {f["id"]: f for f in w.catalogue_openrouter()}.get(m["modele"].split(" · ")[0])
+    except Exception:
+        fiche = None
+    if not fiche:
+        return "—"
+    prix = fiche.get("pricing") or {}
+
+    def p(cle: str, defaut: str = "prompt") -> float:
+        v = prix.get(cle)
+        return float(v if v not in (None, "") else prix.get(defaut) or 0)
+    total = (m["tok_in"] * p("prompt") + m["tok_cache"] * p("input_cache_read") + m["tok_ecrit"]
+             * p("input_cache_write") + m["tok_out"] * p("completion", "completion"))
+    return f"{total:.4f} $"
+
+
 def rapport_principal(mesures: list[dict], reference: str, prompts: list[dict]) -> str:
     n_art = sum(len(p["articles"]) for p in prompts)
     lignes = [
@@ -269,8 +309,8 @@ def rapport_principal(mesures: list[dict], reference: str, prompts: list[dict]) 
         "",
         "| Modèle | JSON valide | Ids d'articles invalides | Histoires inconnues | Nouvelles / rattachements "
         "| Accord rattachements | Accord global | Doublons probables | Refusés à la relecture | Latence moy. (max) "
-        "| Tokens entrée / sortie |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| Tokens entrée / cache / sortie | Coût estimé |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for m in mesures:
         lat = m["latences"]
@@ -281,13 +321,14 @@ def rapport_principal(mesures: list[dict], reference: str, prompts: list[dict]) 
             f"| {m['nouvelles']} / {m['rattach']} | {pct(*m['acc_r'])} | {pct(*m['acc_g'])} "
             f"| {m['doublons']} / {m['nouvelles']} | {relecture} "
             f"| {sum(lat) / max(len(lat), 1):.0f} s ({max(lat, default=0):.0f} s) "
-            f"| {m['tok_in']:,} / {m['tok_out']:,} |".replace(",", " "))
+            + f"| {m['tok_in']:,} / {m['tok_cache']:,} / {m['tok_out']:,} ".replace(",", " ") + f"| {cout(m)} |")
     lignes += ["", "Accord rattachements : part des articles que la référence rattache à une histoire suivie, "
                "rattachés à la même histoire. Accord global : même sort (écarté, nouvelle histoire ou même histoire "
                "suivie) sur tous les articles. Calculés sur les prompts où les deux réponses sont valides. "
                "Refusés à la relecture : textes (nouvelle histoire, nouveau titre, évolution) qu'un autre modèle a "
                "jugés infidèles aux extraits, et que le worker n'aurait donc pas publiés. Tokens : appel principal seul "
-               "(sans la relecture), raisonnement compris ; coût = tokens × prix du modèle."]
+               "(sans la relecture), raisonnement compris ; entrée = au plein tarif, cache = lus dans le cache du "
+               "fournisseur. Coût estimé : tarifs du catalogue OpenRouter."]
     for m in mesures:
         lignes += ["", f"### `{m['modele']}`", ""]
         lignes += [f"- {e}" for e in m["extraits"]] or ["- (aucune nouvelle histoire)"]
@@ -459,7 +500,11 @@ def main() -> int:
                                                              "worker en mode openrouter)")
     p.add_argument("--pieges", type=int, default=12, help="textes piégés soumis à chaque relecteur (0 : aucun)")
     p.add_argument("--variantes", default="brut", help="appel principal : brut, rangé (articles par paquets de "
-                                                       "proximité, manifeste réduit), ou brut,rangé pour comparer")
+                                                       "proximité, manifeste réduit, comme la production), économe "
+                                                       "(rangé + manifeste figé en cache + articles isolés à extrait "
+                                                       "court), séparées par des virgules pour comparer")
+    p.add_argument("--isoles", type=int, default=150, help="variante économe : caractères d'extrait des articles "
+                                                            "isolés (défaut 150)")
     p.add_argument("--sans-relecture", action="store_true",
                    help="ne pas faire relire les textes de chaque modèle (appel principal)")
     p.add_argument("--relecteurs", default="",
@@ -510,20 +555,23 @@ def main() -> int:
     except RuntimeError:
         known_tags = []
     histoires = {t["id"] for t in threads}
-    variantes = [{"range": "rangé"}.get(v.strip(), v.strip()) for v in args.variantes.split(",")
+    variantes = [{"range": "rangé", "econome": "économe"}.get(v.strip(), v.strip()) for v in args.variantes.split(",")
                  if v.strip()] if args.etape == "principal" else ["brut"]
+    w.ISOLES_CHARS = args.isoles
     premiere_vue = None if args.histoires_actuelles else premieres_vues(http, sorted(histoires))
     prompts = [pr for pr in preparer_prompts(http, args.n, threads, known_tags, rangement="rangé" in variantes,
-                                             avant=avant, premiere_vue=premiere_vue)
+                                             avant=avant, premiere_vue=premiere_vue, econome="économe" in variantes)
                if pr["articles" if args.etape == "principal" else "a_trier"]]
     if not prompts:
         w.log("Aucun prompt à rejouer (pas de fenêtre déjà traitée avec des articles à envoyer).")
         return 1
-    prompts_r = [{**pr, "articles": pr["rangé"]["articles"], "principal": pr["rangé"]["principal"]}
-                 for pr in prompts if "rangé" in pr]
-    if "rangé" in variantes and len(prompts_r) != len(prompts):
-        w.log("Variante rangée incomplète : ignorée.")
-        variantes = [v for v in variantes if v != "rangé"]
+    jeux_v = {"brut": prompts}
+    for v in ("rangé", "économe"):
+        jeux_v[v] = [{**pr, "articles": pr[v]["articles"], "principal": pr[v]["principal"]} for pr in prompts if v in pr]
+        if v in variantes and len(jeux_v[v]) != len(prompts):
+            w.log(f"Variante {v} incomplète : ignorée.")
+            variantes = [x for x in variantes if x != v]
+    prompts_r = jeux_v["rangé"]
     w.log(f"{len(prompts)} prompt(s), {len(threads)} histoires actives ; référence {reference} ; "
           f"candidats : {', '.join(candidats)} ; variantes : {', '.join(variantes)}")
 
@@ -533,7 +581,7 @@ def main() -> int:
         jeux[reference] = (reference, prompts)
     for modele in candidats:
         for v in variantes:
-            jeux[modele if v == "brut" else f"{modele} · rangé"] = (modele, prompts if v == "brut" else prompts_r)
+            jeux[modele if v == "brut" else f"{modele} · {v}"] = (modele, jeux_v[v])
     reponses: dict[str, list[dict]] = {}
     for cle, (modele, jeu) in jeux.items():
         reponses[cle] = []
@@ -614,6 +662,21 @@ def main() -> int:
                         f"paquets en tout ; manifeste réduit à "
                         f"{sum(p['rangé']['n_histoires'] for p in prompts) / len(prompts):.0f} histoires en moyenne "
                         f"(sur {len(threads)}).")
+        if "économe" in variantes:
+            car_e = sum(p["économe"]["car"] for p in prompts)
+            car_r = sum(p["économe"]["car_rangé"] for p in prompts)
+            sorts = collections.Counter()
+            for pr, ru in zip(prompts, refs_url):
+                for u in pr["économe"]["isoles"]:
+                    d = (ru or {}).get(u)
+                    sorts["sans référence" if d is None else "écartés" if d == ECARTE
+                          else "rattachés" if isinstance(d, int) else "nouvelle histoire"] += 1
+            nb = lambda x: f"{x:,}".replace(",", " ")
+            rapport += (f"\n\nVariante « économe » : prompts de {nb(car_e)} caractères en tout, contre {nb(car_r)} pour "
+                        f"« rangé » ({pct(car_r - car_e, car_r)} de moins avant cache). Articles isolés envoyés avec "
+                        f"{args.isoles} caractères d'extrait : {sum(sorts.values())} ; en production : "
+                        + ", ".join(f"{n} {k}" for k, n in sorts.most_common()) + ". Les isolés gardés en production "
+                        "(rattachés ou nouvelle histoire) sont ceux qu'un extrait court risque de faire perdre.")
         testes = [m.strip() for m in args.pieges_relecteurs.split(",") if m.strip()] or relecteurs
         if args.pieges and acceptes and testes:
             rapport += "\n\n" + rapport_pieges(tester_pieges(acceptes, testes, args.pieges, args.pause))

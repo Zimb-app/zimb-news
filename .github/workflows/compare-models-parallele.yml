@@ -21,6 +21,9 @@ on:
       relecteurs:
         description: "Relecteurs des textes de chaque modèle (vide = PREFERES_* de production encore disponibles)"
         default: ""
+      variantes:
+        description: "Appel principal : brut, rangé (comme la production), économe (manifeste figé en cache + articles isolés à extrait court), séparées par des virgules"
+        default: "brut"
       etape:
         description: "Appel comparé"
         type: choice
@@ -81,6 +84,7 @@ jobs:
         run: |
           python tools/compare_models.py --n "$N" --modeles "$MODELE" --reference "$REFERENCE" --etape "$ETAPE" \
             --avant "$AVANT" --pause "$PAUSE" --relecteurs "$RELECTEURS" --pieges-relecteurs "$MODELE" \
+            --variantes "${VARIANTES:-brut}" \
             --sortie rapport.md --brut reponses.json
           cat rapport.md >> "$GITHUB_STEP_SUMMARY"
           echo "NOM=$(echo "$MODELE" | tr '/:' '__')" >> "$GITHUB_ENV"
@@ -90,6 +94,7 @@ jobs:
           REFERENCE: ${{ inputs.reference }}
           ETAPE: ${{ inputs.etape }}
           RELECTEURS: ${{ inputs.relecteurs }}
+          VARIANTES: ${{ inputs.variantes }}
           AVANT: ${{ needs.preparer.outputs.avant }}
           PAUSE: ${{ needs.preparer.outputs.pause }}
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}

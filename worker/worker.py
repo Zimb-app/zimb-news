@@ -452,6 +452,16 @@ def route_articles(articles: list[dict], threads: list[dict], connues: dict | No
 # histoires. Le modèle confirme ou corrige des regroupements au lieu de tout comparer avec tout : moins de raisonnement,
 # un prompt plus court. Le rangement n'est qu'une suggestion, que le prompt l'autorise à défaire.
 RANGEMENT = (os.environ.get("RANGEMENT") or "auto").strip().lower()   # auto = comme VERIFICATION ; 1 ; 0
+# Économies d'entrée (mode openrouter, désactivées par défaut) :
+# MANIFESTE_OPENROUTER : « reduit » (défaut) = manifeste limité aux histoires candidates, neuf à chaque passage, jamais
+#   en cache ; « fige » = manifeste complet figé + journal, comme en mode anthropic, qui reste identique d'un appel à
+#   l'autre et peut donc être lu dans le cache du fournisseur (10 % du prix ou moins chez la plupart).
+MANIFESTE_OPENROUTER = (os.environ.get("MANIFESTE_OPENROUTER") or "reduit").strip().lower()
+# ISOLES_CHARS : longueur de l'extrait des articles isolés (seuls dans leur paquet, sans reprise ni histoire proche :
+#   la plupart sont écartés par l'appel principal) ; 0 (défaut) = extrait normal. ISOLE_SIM : ressemblance maximale avec
+#   une histoire suivie pour qu'un article soit jugé isolé.
+ISOLES_CHARS = int(os.environ.get("ISOLES_CHARS") or 0)
+ISOLE_SIM = float(os.environ.get("ISOLE_SIM") or 0.55)
 PAQUET_SIM = float(os.environ.get("PAQUET_SIM") or 0.62)              # ressemblance article ↔ paquet pour les ranger ensemble
 CANDIDATES_PAQUET = int(os.environ.get("CANDIDATES_PAQUET") or 6)     # histoires proposées par paquet
 
@@ -491,6 +501,18 @@ def ranger(ks: list[int], A: np.ndarray, S: np.ndarray | None, threads: list[dic
         candidates += [probes[k] for k in p["ks"] if k in probes and probes[k] not in candidates]
         out.append({"ks": p["ks"], "candidates": candidates})
     return [k for p in out for k in p["ks"]], out
+
+
+def articles_isoles(ordre: list[int], paquets_k: list[dict], articles: list[dict], S: np.ndarray | None,
+                    probes: dict | None = None, deja_vus: dict | None = None) -> set[int]:
+    """Positions (dans `ordre`, l'ordre envoyé au modèle) des articles isolés : seuls dans leur paquet, sans reprise,
+    ni sonde ni texte déjà vu, et sans histoire suivie ressemblante (similarité < ISOLE_SIM)."""
+    probes, deja_vus = probes or {}, deja_vus or {}
+    seuls = {p["ks"][0] for p in paquets_k if len(p["ks"]) == 1}
+    position = {k: i for i, k in enumerate(ordre)}
+    return {position[k] for k in seuls
+            if not articles[k]["mirrors"] and k not in probes and k not in deja_vus
+            and (S is None or S.shape[1] == 0 or float(S[k].max()) < ISOLE_SIM)}
 
 
 def manifeste_reduit(threads: list[dict], ids: set[int], known_tags: list[dict], quand: dt.datetime) -> dict:
@@ -660,12 +682,13 @@ def texte_extrait(a: dict) -> str:
 
 def articles_texte(articles: list[dict], probe_of: dict[int, int] | None = None,
                    deja_vus: dict[int, int] | None = None, court: bool = False,
-                   paquets: list[dict] | None = None) -> str:
+                   paquets: list[dict] | None = None, isoles: set[int] | None = None) -> str:
     """probe_of : index dans `articles` → histoire à laquelle l'article est déjà rattaché.
     deja_vus : index → nombre de parutions antérieures d'un texte écarté jusqu'ici, devenu très repris.
     court : extraits stockés (SNIPPET_CHARS), pour le tri, au lieu des extraits longs.
-    paquets : rangement des articles ({ids : index dans `articles`, candidates : histoires proches}), voir ranger()."""
-    probe_of, deja_vus = probe_of or {}, deja_vus or {}
+    paquets : rangement des articles ({ids : index dans `articles`, candidates : histoires proches}), voir ranger().
+    isoles : index des articles isolés, envoyés avec le début de leur extrait seulement (ISOLES_CHARS)."""
+    probe_of, deja_vus, isoles = probe_of or {}, deja_vus or {}, isoles or set()
 
     def ligne(i: int) -> str:
         a = articles[i]
@@ -674,7 +697,10 @@ def articles_texte(articles: list[dict], probe_of: dict[int, int] | None = None,
             extra += f" (même texte déjà paru {deja_vus[i]} fois, écarté jusqu'ici)"
         if i in probe_of:
             extra += f" (déjà rattaché à #{probe_of[i]} : indique seulement s'il apporte un fait nouveau)"
-        return f"[{i}] {a['domain']}{extra} | {a['title_guess']} | {a['snippet'] if court else texte_extrait(a)}"
+        texte = a["snippet"] if court else texte_extrait(a)
+        if i in isoles and ISOLES_CHARS and len(texte) > ISOLES_CHARS:
+            texte = texte[:ISOLES_CHARS].rsplit(" ", 1)[0] + " […]"
+        return f"[{i}] {a['domain']}{extra} | {a['title_guess']} | {texte}"
 
     if not paquets:
         return "NOUVEAUX ARTICLES :\n" + "\n".join(ligne(i) for i in range(len(articles)))
@@ -733,8 +759,9 @@ def ask_llm(system: str, content: str | list[dict], schema: dict, purpose: str, 
             valider=None) -> tuple[dict, dict]:
     """Appel à sortie JSON structurée (`schema`), quel que soit le fournisseur.
     purpose : "principal" (regroupement en histoires) ou "tri" (premier tri).
-    content : texte, ou blocs de texte Anthropic ; leurs cache_control ne servent qu'en mode anthropic,
-              en mode openrouter les blocs sont concaténés.
+    content : texte, ou blocs de texte Anthropic. En mode openrouter, les blocs sont envoyés tels quels (format
+              accepté par OpenRouter) : leurs cache_control servent aux fournisseurs qui en tiennent compte
+              (Anthropic, Gemini), les autres mettent en cache d'eux-mêmes le début commun des prompts.
     fournisseur, modeles : par défaut ceux de la configuration (LLM_PROVIDER ; CLAUDE_MODEL / TRI_MODEL, ou
               les modèles OpenRouter retenus par preparer_openrouter()).
     valider : contrôle de cohérence de la réponse, en mode openrouter seulement (en mode anthropic, le
@@ -749,8 +776,10 @@ def ask_llm(system: str, content: str | list[dict], schema: dict, purpose: str, 
         liste = [modeles] if isinstance(modeles, str) else list(modeles or MODELES_OPENROUTER.get(purpose) or [])
         if not liste:
             raise RuntimeError(f"aucun modèle OpenRouter retenu pour l'appel {purpose}")
-        texte = content if isinstance(content, str) else "\n\n".join(b["text"] for b in content)
-        return _appel_openrouter(system, texte, schema, purpose, liste, valider)
+        if not isinstance(content, str) and not any(m.startswith(("anthropic/", "google/")) for m in liste):
+            # cache_control ne sert qu'à Anthropic et Gemini : les autres mettent en cache d'eux-mêmes
+            content = [{"type": "text", "text": b["text"]} for b in content]
+        return _appel_openrouter(system, content, schema, purpose, liste, valider)
     raise ValueError(f"LLM_PROVIDER inconnu : {fournisseur}")
 
 
@@ -807,7 +836,7 @@ def _cumuler(total: dict, usage: dict) -> None:
         total[k] += usage.get(k) or 0
 
 
-def _appel_openrouter(system: str, texte: str, schema: dict, purpose: str, modeles: list[str],
+def _appel_openrouter(system: str, texte: str | list[dict], schema: dict, purpose: str, modeles: list[str],
                       valider=None) -> tuple[dict, dict]:
     """Deux essais au plus. Si la réponse est inutilisable (refus, réponse tronquée, JSON invalide, non conforme
     au schéma ou incohérent), le second essai part sans le modèle fautif. Les erreurs d'API, elles, ont déjà
@@ -887,7 +916,7 @@ def _post_borne(url: str, body: dict, headers: dict, delai: float) -> httpx.Resp
         return httpx.Response(r.status_code, headers=entetes, content=b"".join(morceaux))
 
 
-def _requete_openrouter(system: str, texte: str, schema: dict, purpose: str,
+def _requete_openrouter(system: str, texte: str | list[dict], schema: dict, purpose: str,
                         modeles: list[str]) -> tuple[dict, dict]:
     """Un appel à OpenRouter, qui passe de lui-même au modèle suivant de `modeles` en cas d'erreur.
     Débit dépassé ou fournisseur indisponible (429, 502, 503) : deux nouveaux essais, après Retry-After.
@@ -937,11 +966,16 @@ def _requete_openrouter(system: str, texte: str, schema: dict, purpose: str,
         raise RuntimeError(f"OpenRouter {r.status_code} : {detail or r.text[:300]}")
 
     u = corps.get("usage") or {}
+    details = u.get("prompt_tokens_details") or {}
+    lus, ecrits = int(details.get("cached_tokens") or 0), int(details.get("cache_write_tokens") or 0)
     modele = corps.get("model") or modeles[0]
-    usage = {"model": modele, "input_tokens": int(u.get("prompt_tokens") or 0),
-             "output_tokens": int(u.get("completion_tokens") or 0), "cache_read_tokens": 0, "cache_write_tokens": 0}
+    # comme en mode anthropic : input_tokens = tokens d'entrée au plein tarif, hors cache
+    usage = {"model": modele, "input_tokens": max(int(u.get("prompt_tokens") or 0) - lus - ecrits, 0),
+             "output_tokens": int(u.get("completion_tokens") or 0), "cache_read_tokens": lus,
+             "cache_write_tokens": ecrits}
     log(f"  {purpose} : réponse de {modele} en {duree:.0f} s "
-        f"({usage['input_tokens']} tokens en entrée, {usage['output_tokens']} en sortie)")
+        f"({usage['input_tokens']} tokens en entrée" + (f", {lus} lus dans le cache" if lus else "")
+        + (f", {ecrits} écrits dans le cache" if ecrits else "") + f", {usage['output_tokens']} en sortie)")
     choix = (corps.get("choices") or [{}])[0]
     if choix.get("error"):   # erreur du fournisseur pendant la génération, malgré le code 200
         e = choix["error"]
@@ -1815,12 +1849,16 @@ def main() -> int:
     prompt_articles = [articles[k] for k in routing["to_claude"]]
     probe_of = {i: routing["probes"][k] for i, k in enumerate(routing["to_claude"]) if k in routing["probes"]}
     deja_vus = {i: routing["deja_vus"][k] for i, k in enumerate(routing["to_claude"]) if k in routing["deja_vus"]}
-    paquets = None
+    paquets, isoles = None, set()
     if paquets_k:
         position = {k: i for i, k in enumerate(routing["to_claude"])}
         paquets = [{"ids": [position[k] for k in p["ks"]], "candidates": p["candidates"]} for p in paquets_k]
+        if ISOLES_CHARS:
+            isoles = articles_isoles(routing["to_claude"], paquets_k, articles, routing["S"], routing["probes"],
+                                     routing["deja_vus"])
         log(f"Rangement : {len(paquets)} paquet(s) pour {len(prompt_articles)} article(s), "
-            f"{len({c for p in paquets for c in p['candidates']})} histoire(s) candidate(s)")
+            f"{len({c for p in paquets for c in p['candidates']})} histoire(s) candidate(s)"
+            + (f", {len(isoles)} article(s) isolé(s) à extrait court" if ISOLES_CHARS else ""))
     n_auto = sum(len(ks) for ks in routing["auto"].values())
     n_rep = sum(len(ks) for ks in routing["reprises"].values())
     log(f"Empreintes : {n_rep} texte(s) déjà traité(s) rattaché(s) à {len(routing['reprises'])} histoire(s), "
@@ -1830,7 +1868,7 @@ def main() -> int:
 
     manif, content = None, []
     if prompt_articles:
-        if paquets:   # manifeste limité aux histoires candidates, neuf à chaque passage
+        if paquets and MANIFESTE_OPENROUTER != "fige":   # manifeste limité aux candidates, neuf à chaque passage
             try:
                 known_tags = rpc(http, "week_topics", {"days": 7, "lim": KNOWN_TAGS, "min_threads": 1})
             except RuntimeError as e:
@@ -1840,7 +1878,7 @@ def main() -> int:
         else:
             manif = preparer_manifeste(http, threads, started, regulier)
         journal = manif["journal"] + ([manif["ajout"]] if manif["ajout"] else [])
-        texte_articles = articles_texte(prompt_articles, probe_of, deja_vus, paquets=paquets)
+        texte_articles = articles_texte(prompt_articles, probe_of, deja_vus, paquets=paquets, isoles=isoles)
         content = prompt_blocks(manif["texte"], journal, texte_articles, manif["cache"])
         log(f"Prompt : {manif['info']} — manifeste {len(manif['texte']):,} car., "
             f"journal {sum(map(len, journal)):,} car. (dont {len(manif['ajout']):,} nouveaux), "
