@@ -761,7 +761,8 @@ def ask_llm(system: str, content: str | list[dict], schema: dict, purpose: str, 
     purpose : "principal" (regroupement en histoires) ou "tri" (premier tri).
     content : texte, ou blocs de texte Anthropic. En mode openrouter, chaque bloc part dans son propre message
               utilisateur, pour que le cache du fournisseur relise les messages du début (manifeste, journal),
-              identiques d'un passage à l'autre ; leurs cache_control ne sont gardés que pour Anthropic et Gemini.
+              identiques d'un passage à l'autre ; leurs cache_control sont gardés pour les modèles à cache explicite
+              (voir cache_explicite).
     fournisseur, modeles : par défaut ceux de la configuration (LLM_PROVIDER ; CLAUDE_MODEL / TRI_MODEL, ou
               les modèles OpenRouter retenus par preparer_openrouter()).
     valider : contrôle de cohérence de la réponse, en mode openrouter seulement (en mode anthropic, le
@@ -776,11 +777,25 @@ def ask_llm(system: str, content: str | list[dict], schema: dict, purpose: str, 
         liste = [modeles] if isinstance(modeles, str) else list(modeles or MODELES_OPENROUTER.get(purpose) or [])
         if not liste:
             raise RuntimeError(f"aucun modèle OpenRouter retenu pour l'appel {purpose}")
-        if not isinstance(content, str) and not any(m.startswith(("anthropic/", "google/")) for m in liste):
-            # cache_control ne sert qu'à Anthropic et Gemini : les autres mettent en cache d'eux-mêmes
+        if not isinstance(content, str) and not cache_explicite(liste[:MODELES_PAR_APPEL]):
             content = [{"type": "text", "text": b["text"]} for b in content]
         return _appel_openrouter(system, content, schema, purpose, liste, valider)
     raise ValueError(f"LLM_PROVIDER inconnu : {fournisseur}")
+
+
+def cache_explicite(modeles: list[str]) -> bool:
+    """Les points de cache (cache_control) servent-ils à ces modèles ? Oui pour Anthropic et Gemini, et pour tout
+    modèle dont le catalogue facture l'écriture dans le cache : son fournisseur ne relit que jusqu'aux points marqués
+    (gpt-6-luna, 02/12/2026 : sans eux, seul le message système était relu, et tout le reste réécrit à 1,25 ×)."""
+    try:
+        fiches = {m["id"]: m for m in catalogue_openrouter()}
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        fiches = {}
+
+    def explicite(m: str) -> bool:
+        prix = (fiches.get(m) or {}).get("pricing") or {}
+        return m.startswith(("anthropic/", "google/")) or prix.get("input_cache_write") not in (None, "", "0")
+    return any(explicite(m) for m in modeles)
 
 
 def _appel_anthropic(system: str, content, schema: dict, purpose: str, modele: str) -> tuple[dict, dict]:
