@@ -55,13 +55,14 @@ NOUVELLE = "nouvelle"
 # --------------------------------------------------------------------------- Prompts (lecture seule)
 
 def preparer_prompts(http: httpx.Client, n: int, threads: list[dict], known_tags: list[dict],
-                     rangement: bool = False) -> list[dict]:
+                     rangement: bool = False, avant: dt.datetime | None = None) -> list[dict]:
     """Prompts des N dernières fenêtres déjà traitées par le worker, construits comme dans un passage.
-    rangement : ajoute la variante rangée (articles par paquets de proximité, manifeste réduit aux candidates)."""
+    rangement : ajoute la variante rangée (articles par paquets de proximité, manifeste réduit aux candidates).
+    avant : seulement les fenêtres finies à cette heure (des jobs lancés en parallèle rejouent ainsi les mêmes)."""
     maintenant = dt.datetime.now(dt.timezone.utc)
     files = w.list_recent_files(http, maintenant)
     previous, _, _ = w.etat_passages(http)
-    traites = [f for f in files if previous is None or f[2] <= previous]
+    traites = [f for f in files if (previous is None or f[2] <= previous) and (avant is None or f[2] <= avant)]
     choisis = traites[-n:]
     if not choisis:
         return []
@@ -299,6 +300,8 @@ def corrompre(texte: str, noms: list[str]) -> tuple[str, str] | None:
 
 
 def tester_pieges(acceptes: list[dict], relecteurs: list[str], n: int, pause: float) -> list[dict]:
+    """Un même lot de pièges pour chaque relecteur. Une réponse sans un verdict par texte compte comme une erreur
+    (comme dans le worker, où elle fait échouer la relecture)."""
     hasard = random.Random(1)   # tirage reproductible
     noms = sorted({m.group() for it in acceptes for m in NOM_PROPRE.finditer(it["texte"]) if m.start() > 0})
     lot = []
@@ -428,7 +431,17 @@ def main() -> int:
                                                        "proximité, manifeste réduit), ou brut,rangé pour comparer")
     p.add_argument("--sans-relecture", action="store_true",
                    help="ne pas faire relire les textes de chaque modèle (appel principal)")
+    p.add_argument("--relecteurs", default="",
+                   help="relecteurs des textes, séparés par des virgules (défaut : modèles de PREFERES_* disponibles)")
+    p.add_argument("--pieges-relecteurs", default="",
+                   help="relecteurs soumis aux pièges, séparés par des virgules (défaut : les relecteurs)")
+    p.add_argument("--avant", default="", help="heure ISO (UTC) : seulement les fenêtres finies à cette heure, "
+                                               "pour que des jobs parallèles rejouent les mêmes")
     args = p.parse_args()
+    avant = None
+    if args.avant:
+        avant = dt.datetime.fromisoformat(args.avant.replace("Z", "+00:00"))
+        avant = avant if avant.tzinfo else avant.replace(tzinfo=dt.timezone.utc)
     SEUIL_DOUBLON = args.seuil_doublon
     w.EXTRAIT_CHARS = args.extrait   # extraits longs, comme le worker en mode openrouter
 
@@ -466,7 +479,8 @@ def main() -> int:
     histoires = {t["id"] for t in threads}
     variantes = [{"range": "rangé"}.get(v.strip(), v.strip()) for v in args.variantes.split(",")
                  if v.strip()] if args.etape == "principal" else ["brut"]
-    prompts = [pr for pr in preparer_prompts(http, args.n, threads, known_tags, rangement="rangé" in variantes)
+    prompts = [pr for pr in preparer_prompts(http, args.n, threads, known_tags, rangement="rangé" in variantes,
+                                             avant=avant)
                if pr["articles" if args.etape == "principal" else "a_trier"]]
     if not prompts:
         w.log("Aucun prompt à rejouer (pas de fenêtre déjà traitée avec des articles à envoyer).")
@@ -499,8 +513,12 @@ def main() -> int:
     acceptes: list[dict] = []   # textes acceptés, matière des pièges
     relecteurs: list[str] = []
     if args.etape == "principal" and not args.sans_relecture:
-        etats = w.etat_preferes(list(dict.fromkeys(w.PREFERES_PRINCIPAL + w.PREFERES_TRI)))
-        relecteurs = [m for m, raison in etats.items() if raison is None]
+        demandes_r = [m.strip() for m in args.relecteurs.split(",") if m.strip()]
+        if demandes_r:   # demandés explicitement : relus même si le catalogue les dit inutilisables
+            relecteurs = demandes_r
+        else:
+            etats = w.etat_preferes(list(dict.fromkeys(w.PREFERES_PRINCIPAL + w.PREFERES_TRI)))
+            relecteurs = [m for m, raison in etats.items() if raison is None]
         if not relecteurs or not os.environ.get("OPENROUTER_API_KEY"):
             w.log("Relecture impossible : aucun modèle de PREFERES_* disponible ou pas de clé OpenRouter.")
             relecteurs = []
@@ -555,8 +573,9 @@ def main() -> int:
                         f"paquets en tout ; manifeste réduit à "
                         f"{sum(p['rangé']['n_histoires'] for p in prompts) / len(prompts):.0f} histoires en moyenne "
                         f"(sur {len(threads)}).")
-        if args.pieges and acceptes and relecteurs:
-            rapport += "\n\n" + rapport_pieges(tester_pieges(acceptes, relecteurs, args.pieges, args.pause))
+        testes = [m.strip() for m in args.pieges_relecteurs.split(",") if m.strip()] or relecteurs
+        if args.pieges and acceptes and testes:
+            rapport += "\n\n" + rapport_pieges(tester_pieges(acceptes, testes, args.pieges, args.pause))
     else:
         if claude:
             refs = [{i for i in r["data"]["ecarter"] if isinstance(i, int)} if r["ok"] else None for r in ref_res]

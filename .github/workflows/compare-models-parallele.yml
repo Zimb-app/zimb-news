@@ -1,0 +1,153 @@
+name: compare-models-parallele
+# Comme compare-models, mais un job par modèle, lancés en parallèle sur les mêmes fenêtres GDELT (heure de coupure
+# fixée au départ). Chaque modèle est mesuré deux fois :
+#   - comme rédacteur (appel principal ou tri), ses textes relus par les relecteurs de production ;
+#   - comme relecteur, sur un lot de textes piégés (fautes glissées exprès) : ce qu'il rattrape, ce qu'il refuse à
+#     tort, et s'il rend bien un verdict par texte (sinon le worker échoue, comme le 02/12/2026 à 02:21).
+# Lecture seule : rien n'est écrit en base. Rapport assemblé dans le résumé du dernier job et en artefact (14 jours).
+
+on:
+  workflow_dispatch:
+    inputs:
+      modeles:
+        description: "Modèles comparés, séparés par des virgules (un job chacun ; un modèle payant comme mistralai/mistral-nemo consomme des crédits OpenRouter)"
+        default: "mistralai/mistral-nemo,baidu/ernie-5.5-flash-preview:free,nvidia/nemotron-3.5-super-vl:free"
+      n:
+        description: "Nombre de fenêtres GDELT de 15 min rejouées"
+        default: "4"
+      reference:
+        description: "Référence : historique (décisions de production, gratuit), aucun, ou modèle Claude (payant, appelé dans chaque job)"
+        default: "historique"
+      relecteurs:
+        description: "Relecteurs des textes de chaque modèle (vide = PREFERES_* de production encore disponibles)"
+        default: ""
+      etape:
+        description: "Appel comparé"
+        type: choice
+        options: [principal, tri]
+        default: principal
+
+permissions:
+  contents: read
+
+jobs:
+  preparer:
+    runs-on: ubuntu-latest
+    outputs:
+      modeles: ${{ steps.p.outputs.modeles }}
+      avant: ${{ steps.p.outputs.avant }}
+      pause: ${{ steps.p.outputs.pause }}
+    steps:
+      - id: p
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import datetime as dt, json, os
+          modeles = list(dict.fromkeys(m.strip() for m in os.environ["MODELES"].split(",") if m.strip()))
+          print("modeles=" + json.dumps(modeles))
+          print("avant=" + dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
+          # même clé OpenRouter pour tous les jobs : pause allongée pour rester sous ~20 requêtes par minute en tout
+          print(f"pause={3.5 * max(len(modeles), 1):.1f}")
+          EOF
+          cat "$GITHUB_OUTPUT"
+        env:
+          MODELES: ${{ inputs.modeles }}
+
+  comparer:
+    needs: preparer
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        modele: ${{ fromJSON(needs.preparer.outputs.modeles) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: worker/requirements.txt
+
+      - run: pip install -r worker/requirements.txt
+
+      - name: Cache du modèle d'embeddings
+        uses: actions/cache@v4
+        with:
+          path: .cache/fastembed
+          key: fastembed-paraphrase-multilingual-MiniLM-L12-v2
+
+      - name: Comparer ${{ matrix.modele }}
+        run: |
+          python tools/compare_models.py --n "$N" --modeles "$MODELE" --reference "$REFERENCE" --etape "$ETAPE" \
+            --avant "$AVANT" --pause "$PAUSE" --relecteurs "$RELECTEURS" --pieges-relecteurs "$MODELE" \
+            --sortie rapport.md --brut reponses.json
+          cat rapport.md >> "$GITHUB_STEP_SUMMARY"
+          echo "NOM=$(echo "$MODELE" | tr '/:' '__')" >> "$GITHUB_ENV"
+        env:
+          MODELE: ${{ matrix.modele }}
+          N: ${{ inputs.n }}
+          REFERENCE: ${{ inputs.reference }}
+          ETAPE: ${{ inputs.etape }}
+          RELECTEURS: ${{ inputs.relecteurs }}
+          AVANT: ${{ needs.preparer.outputs.avant }}
+          PAUSE: ${{ needs.preparer.outputs.pause }}
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          PREFERES_PRINCIPAL: ${{ vars.PREFERES_PRINCIPAL }}
+          PREFERES_TRI: ${{ vars.PREFERES_TRI }}
+          CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
+          CLAUDE_EFFORT: ${{ vars.CLAUDE_EFFORT }}
+          TRI_MODEL: ${{ vars.TRI_MODEL }}
+          ACTIVE_HOURS: ${{ vars.ACTIVE_HOURS }}
+          SOURCES_MIN: ${{ vars.SOURCES_MIN }}
+          AUTO_ATTACH: ${{ vars.AUTO_ATTACH }}
+          OPENROUTER_TIMEOUT: ${{ vars.OPENROUTER_TIMEOUT }}
+          OPENROUTER_EFFORT: ${{ vars.OPENROUTER_EFFORT }}
+          OPENROUTER_EFFORT_TRI: ${{ vars.OPENROUTER_EFFORT_TRI }}
+          OPENROUTER_EFFORT_VERIF: ${{ vars.OPENROUTER_EFFORT_VERIF }}
+          OPENROUTER_TEMPERATURE: ${{ vars.OPENROUTER_TEMPERATURE }}
+          PAQUET_SIM: ${{ vars.PAQUET_SIM }}
+          CANDIDATES_PAQUET: ${{ vars.CANDIDATES_PAQUET }}
+          EMBED_CACHE: .cache/fastembed
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: comparaison-${{ env.NOM || strategy.job-index }}
+          path: |
+            rapport.md
+            reponses.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  assembler:
+    needs: comparer
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: comparaison-*
+          path: parts
+      - name: Rapport assemblé
+        run: |
+          {
+            echo "# Comparaison en parallèle (${{ inputs.etape }})"
+            echo
+            echo "Un job par modèle, mêmes fenêtres GDELT. Les tableaux « Pièges » mesurent chaque modèle comme relecteur."
+            for f in parts/*/rapport.md; do
+              [ -f "$f" ] || continue
+              echo; echo "---"; echo
+              sed '1s/^# /## /' "$f"
+            done
+          } > rapport.md
+          cat rapport.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rapport-assemble
+          path: rapport.md
+          retention-days: 14
