@@ -97,7 +97,7 @@ def charger(http: httpx.Client, jours: int, maximum: int) -> tuple[list[dict], l
 def embarquer(modele: str, textes: list[str], cote: str) -> tuple[np.ndarray, float]:
     """Vecteurs normalisés et coût (en $) ; cote = "article" ou "histoire" (préfixes de e5)."""
     if modele == "local":
-        return w.embed(textes), 0.0
+        return w.embed(textes, fournisseur="local"), 0.0
     if "e5" in modele:   # e5 : préfixe « query: » des deux côtés pour une similarité symétrique
         textes = [f"query: {x}" for x in textes]
     vecteurs, cout = [], 0.0

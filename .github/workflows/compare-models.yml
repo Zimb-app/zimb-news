@@ -70,6 +70,10 @@ jobs:
           ACTIVE_HOURS: ${{ vars.ACTIVE_HOURS }}
           SOURCES_MIN: ${{ vars.SOURCES_MIN }}
           AUTO_ATTACH: ${{ vars.AUTO_ATTACH }}
+          AUTO_MARGIN: ${{ vars.AUTO_MARGIN }}
+          EMPREINTE_SIM: ${{ vars.EMPREINTE_SIM }}
+          EMBED_PROVIDER: ${{ vars.EMBED_PROVIDER }}
+          EMBED_MODEL: ${{ vars.EMBED_MODEL }}
           OPENROUTER_TIMEOUT: ${{ vars.OPENROUTER_TIMEOUT }}
           OPENROUTER_EFFORT: ${{ vars.OPENROUTER_EFFORT }}
           OPENROUTER_EFFORT_TRI: ${{ vars.OPENROUTER_EFFORT_TRI }}
