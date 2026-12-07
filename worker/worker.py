@@ -888,7 +888,8 @@ def _requete_openrouter(system: str, texte: str, schema: dict, purpose: str,
             time.sleep(5)
             continue
         if r.status_code in (429, 502, 503) and essai < 2:
-            attente = _attente(r.headers.get("retry-after"), 15.0 * (essai + 1))
+            # Au moins 15 puis 30 s : les modèles gratuits renvoient Retry-After: 1, trop court pour que ça passe.
+            attente = max(_attente(r.headers.get("retry-after"), 0.0), 15.0 * (essai + 1))
             log(f"  OpenRouter {r.status_code} ({purpose}) : nouvel essai dans {attente:.0f} s")
             time.sleep(attente)
             continue
@@ -1264,14 +1265,17 @@ def verifier_verdicts(data: dict, n: int) -> None:
 
 
 def modeles_verification(auteur: str) -> list[str] | None:
-    """Relecteurs (mode openrouter) : les modèles retenus, sauf celui qui a rédigé. None en mode anthropic."""
+    """Relecteurs (mode openrouter) : les modèles retenus, sauf celui qui a rédigé, puis celui-ci en dernier
+    recours (OpenRouter n'y passe que si les autres sont en erreur, par exemple débit dépassé : sans lui, un seul
+    autre modèle saturé faisait échouer tout le passage). None en mode anthropic."""
     if LLM_PROVIDER != "openrouter":
         return None
     tous = list(dict.fromkeys(MODELES_OPENROUTER["principal"] + MODELES_OPENROUTER["tri"]))
     autres = [m for m in tous if not _meme_modele(m, auteur)]
     if not autres:
         log("  ! un seul modèle disponible : il relit ses propres textes")
-    return autres or tous
+        return tous
+    return autres[:MODELES_PAR_APPEL - 1] + [m for m in tous if _meme_modele(m, auteur)][:1]
 
 
 def verifier_textes(groups: list[dict], articles: list[dict], threads: list[dict], auteur: str,
